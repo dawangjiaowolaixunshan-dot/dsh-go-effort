@@ -34,8 +34,55 @@ const SKIP_DIRS = new Set([
   ".vscode",
   ".gradle",
   ".dart_tool",
+  "licenses",
+  "license",
+  "archive",
+  "archives",
+  "backup",
+  "backups",
+  "vendor",
+  "third_party",
+  "pods",
+  ".symlinks",
+  ".fvm",
+  ".pub-cache",
+  "coverage",
+  "ephemeral",
   "双子星外包成果"
 ]);
+
+const SKIP_NOISE_FILE_PATTERNS = [
+  /\.(bak|orig|old|tmp)(\.[^.]+)?$/i,
+  /\.min\.(js|css)$/i,
+  /^(OFL|LICENSE|COPYING|NOTICE)(\.(txt|md))?$/i
+];
+
+const SKIP_LICENSE_PATH_RE = /(^|[\\/])licenses([\\/]|$)/i;
+
+const FREE_CHAT_ADVISOR_GUARDRAIL =
+  "【顾问说明：你只需作为纯文本技术与业务顾问进行书面分析、根因推演与方案建议；本地文件读写、代码修改、编译打包与设备实测均由本地工程师执行，无需你访问本地环境或操控设备，请直接基于下方信息与随附材料深入作答。】";
+
+const FREE_CHAT_RISK_ACTION_RE =
+  /(落盘|连不上|还是不行|做这个|编译|打包|封包|安装|运行效果|实测效果|执行操作|session-|apk|打不开|闪退|卡死)/i;
+
+const SHORT_FOLLOWUP_PREFIX_RE =
+  /^(还是|依然|仍然|总是|又|那|好的|好|行|可以|做这个|按这个|继续|不对|不行)/;
+
+const EXTERNAL_SEARCH_INTENT_RE =
+  /(搜索|联网|上网|最新|官网|法规|国标|标准|公告|论文|新闻|价格|行情|202[5-9]|https?:\/\/)/i;
+
+const DSH_GO_DOMAIN_HINT_RE =
+  /(apk|flutter|dart|relay|webrtc|软冷启|重连|断连|连不上|手机端|后台)/i;
+
+const CODE_FILE_RE =
+  /\.(dart|ts|tsx|js|jsx|mjs|cjs|py|rs|go|swift|kt|java|c|cc|cpp|h|hpp|vue|svelte|sh)$/i;
+
+const SRC_DIR_RE = /(^|\/)(lib|src|server|web|shared|app)\//i;
+const CORE_LIB_SRC_DIR_RE = /(^|\/)(lib|src|server|web|shared)\//i;
+const LOW_PRIORITY_DIR_RE = /(^|\/)(assets|examples?|fixtures?|__fixtures__|test|tests|__tests__|mocks?)\//i;
+const GENERATED_CODE_RE = /\.(g|freezed|gen)\.dart$/i;
+const CONNECTIVITY_HINT_RE = /(连不上|重连|断连|断网|掉线|弱网|软冷启|后台|relay|webrtc|socket|连接)/i;
+const CONNECTIVITY_PATH_RE = /(reconnect|relay|webrtc|connect|transport|lifecycle|heartbeat|keepalive|socket|remote|network|watchdog|resume)/i;
 
 const SKIP_LOCK_FILES = new Set([
   "package-lock.json",
@@ -278,17 +325,81 @@ export function extractReviewVerdict(bodyText) {
 export function isGenericWebGeminiRefusal(bodyText) {
   const s = String(bodyText ?? "").replace(/\r\n/g, "\n").trim();
   if (!s || s.length > 160) return false;
+  if (s.split("\n").length > 3) return false;
   const compact = s.replace(/\s+/g, " ");
-  if (compact.split("\n").length > 3) return false;
   return (
-    /^(?:(?:很抱歉|抱歉|对不起|请恕我爱莫能助)[，,。.!！\s]*)?我只?是一个语言模型[，,。.!！\s]*(?:这|该问题|此问题|你提出的(?:问题|请求)?)?(?:已)?(超出|理解不了|不具备|无法|没法|不能|暂时无法|帮不上)/.test(compact) ||
-    /^(?:(?:很抱歉|抱歉|对不起|请恕我爱莫能助)[，,。.!！\s]*)?由于(?:我)?程序(?:代码)?的局限[，,。.!！\s]*我?(?:暂时)?(没法|无法|不能|帮不上)(?:办到|完成|做到|处理|协助|回答|满足)?[。！!.？?]*$/.test(compact) ||
+    /^(?:(?:很抱歉|抱歉|对不起|请恕我爱莫能助)[，,。.!！\s]*)?我(只)?是一个(大型)?语言模型[，,。.!！\s]*(理解不了|不具备|无法|没法|不能|暂时无法|帮不上|这超出了|超出了)/.test(compact) ||
+    /^(?:(?:很抱歉|抱歉|对不起|请恕我爱莫能助)[，,。.!！\s]*)?由于(?:我)?(程序代码|代码|系统|模型|设计).*?(局限|限制)[，,。.!！\s]*我(?:暂时)?(没法|无法|不能|办不到|帮不上)[^。！？\n]{0,20}[。！!.？?]*$/.test(compact) ||
     /^我只会生成文本[，,。.!！\s]*(你提出的|这|该问题)?.*(超出|无法|没法|不能|帮不上)/.test(compact) ||
     /^我是一个文本\s*AI[，,。.!！\s]*(这|该问题)?.*(超出|无法|没法|不能|帮不上)/.test(compact) ||
     /^作为(一个)?(大型)?语言模型[，,。.!！\s]*我(暂时)?(无法|不能|没法|帮不上|无法协助|无法处理)/.test(compact) ||
     /^(I'm|I am)\s+(just\s+)?a\s+(text-based\s+)?(AI|language model)\b.*(can't|cannot|unable|don't have the ability|beyond my)/i.test(compact) ||
     /^(Sorry[,\s]+)?I\s+(can't|cannot)\s+help\s+with\s+that[.!]?$/i.test(compact)
   );
+}
+
+/**
+ * Sanitize local file:/// URLs, macOS /Users/... absolute paths, and internal
+ * session UUIDs from history/context snippets before sending to Gemini Web,
+ * preventing Gemini's capability-boundary guard from misclassifying prompts.
+ */
+export function sanitizeHistoryForWebGemini(text) {
+  let out = String(text ?? "");
+  if (!out) return "";
+
+  const extractFileTail = (rawPath) => {
+    const clean = String(rawPath || "").replace(/[.,;!?]+$/, "");
+    const parts = clean.split("/").filter(Boolean);
+    return parts[parts.length - 1] || "本地文件";
+  };
+
+  // 1. Markdown links with file:/// URLs: [label](<file:///Users/.../foo.dart#L10-L20>) or [label](file:///.../foo.dart)
+  out = out.replace(/\[([^\]]+)\]\(\s*<?file:\/\/\/([^>\s)]+)>?\s*\)/gi, (_m, rawLabel, rawPath) => {
+    const label = String(rawLabel || "").trim();
+    const tail = extractFileTail(rawPath);
+    if (!label || /file:\/\/|\/Users\//i.test(label)) {
+      return `\`${tail}\``;
+    }
+    const tailBase = tail.split("#")[0];
+    if (label === tail || label === tailBase || tail.startsWith(`${label}#`)) {
+      return `\`${tail}\``;
+    }
+    return `${label}（\`${tail}\`）`;
+  });
+
+  // 2. Bare file:/// URLs (optionally wrapped in angle brackets)
+  out = out.replace(/<?file:\/\/\/([^\s)>\]"']+)>?/gi, (_m, rawPath) => {
+    const tail = extractFileTail(rawPath);
+    return `\`${tail}\``;
+  });
+
+  // 3. Bare macOS absolute paths /Users/<user>/<rest> -> <rest>
+  out = out.replace(/\/Users\/[^/\s]+\/([^\s)\]`"']+)/g, "$1");
+
+  // 4. Internal session UUIDs -> 本地历史会话
+  out = out.replace(/session-[0-9a-f]{8}-[0-9a-f-]{13,}/gi, "本地历史会话");
+
+  return out;
+}
+
+function extractLatestBodySnippet(latest, maxChars = 600) {
+  if (!latest || typeof latest !== "object") return "";
+  let raw = "";
+  const rf = String(latest.resultFile || "").trim();
+  if (rf && fs.existsSync(rf)) {
+    try {
+      const content = fs.readFileSync(rf, "utf8").replace(/\r\n/g, "\n");
+      const sepIdx = content.indexOf("\n---\n");
+      raw = (sepIdx >= 0 ? content.slice(sepIdx + 5) : content).trim();
+    } catch {}
+  }
+  if (!raw) {
+    raw = String(latest.preview || "").trim();
+  }
+  if (!raw || isGenericWebGeminiRefusal(raw)) return "";
+  const cleaned = sanitizeHistoryForWebGemini(redactSecrets(raw).text).trim();
+  if (!cleaned || isGenericWebGeminiRefusal(cleaned)) return "";
+  return cleaned.length > maxChars ? `${cleaned.slice(0, maxChars)}…` : cleaned;
 }
 
 export function formatMarkdownCodeFence(content, lang = "") {
@@ -454,7 +565,8 @@ export function packProjectMaterials({
   targets = [],
   cwd = "",
   title = "项目分析",
-  maxBytes = 3.5 * 1024 * 1024,
+  promptHint = "",
+  maxBytes = 1.8 * 1024 * 1024,
   maxSingleFileBytes = 1.5 * 1024 * 1024,
   archiveRoot = ""
 } = {}) {
@@ -489,6 +601,16 @@ export function packProjectMaterials({
     if (!isExplicitSingleFile && SKIP_LOCK_FILES.has(base.toLowerCase())) {
       skipped.push({ path: real, reason: "跳过锁文件" });
       return;
+    }
+    if (!isExplicitSingleFile) {
+      if (SKIP_NOISE_FILE_PATTERNS.some((re) => re.test(base))) {
+        skipped.push({ path: real, reason: "跳过备份/压缩/协议文本" });
+        return;
+      }
+      if (SKIP_LICENSE_PATH_RE.test(real)) {
+        skipped.push({ path: real, reason: "跳过第三方授权协议文本" });
+        return;
+      }
     }
     let st;
     try {
@@ -552,7 +674,7 @@ export function packProjectMaterials({
         entries.sort((a, b) => a.name.localeCompare(b.name));
         for (const ent of entries) {
           if (ent.isDirectory()) {
-            if (SKIP_DIRS.has(ent.name) || ent.name.startsWith(".")) continue;
+            if (SKIP_DIRS.has(ent.name) || SKIP_DIRS.has(ent.name.toLowerCase()) || ent.name.startsWith(".")) continue;
             walk(path.join(dir, ent.name), depth + 1);
           } else if (ent.isFile()) {
             if (isSensitiveFilename(ent.name)) {
@@ -609,24 +731,87 @@ export function packProjectMaterials({
     filteredCandidates.push(c);
   }
 
+  // Identify matched top-level subdirectories when scanning a multi-project workspace
+  const topSubdirs = new Set();
+  for (const c of filteredCandidates) {
+    const relPosix = relOf(c.path).split(path.sep).join("/");
+    const slashIdx = relPosix.indexOf("/");
+    if (slashIdx > 0) {
+      topSubdirs.add(relPosix.slice(0, slashIdx));
+    }
+  }
+  const matchedTopDirs = new Set();
+  const hintStr = String(promptHint || "").trim();
+  if (topSubdirs.size > 1 && hintStr) {
+    const normToken = (v) => String(v || "").toLowerCase().replace(/[-_\s]+/g, "");
+    const normHint = normToken(hintStr);
+    for (const dir of topSubdirs) {
+      const nd = normToken(dir);
+      if (nd.length >= 2 && normHint.includes(nd)) {
+        matchedTopDirs.add(dir);
+      }
+    }
+    if (DSH_GO_DOMAIN_HINT_RE.test(hintStr) && topSubdirs.has("dsh-go")) {
+      matchedTopDirs.add("dsh-go");
+    }
+  }
+
+  const boostConnectivityPaths = CONNECTIVITY_HINT_RE.test(hintStr);
+
   filteredCandidates.sort((a, b) => {
-    const score = (item) => {
+    const rank = (item) => {
       const rel = relOf(item.path);
-      const lower = rel.toLowerCase();
-      const isRoot = !rel.includes(path.sep);
-      if (item.kind === "html-snapshot") return 8;
-      if (/^readme\.md$/i.test(path.basename(rel))) return 0;
-      if (isRoot && lower.endsWith(".md")) return 1;
-      if (/^package\.json$|^pubspec\.yaml$|^pyproject\.toml$/i.test(path.basename(rel))) return 2;
-      if (item.kind === "docx" && /(正式|干净|成品|最终|定稿|备案)/.test(rel)) return 3;
-      if (lower.startsWith("docs/") || lower.startsWith("shared/") || lower.startsWith("src/") || lower.startsWith("server/") || lower.startsWith("web/")) return 4;
-      if (item.kind === "docx" && !/(引用|法规|参考|原文)/.test(rel)) return 5;
-      if (item.kind === "text") return 6;
-      return 7;
+      const relPosix = rel.split(path.sep).join("/");
+      const lower = relPosix.toLowerCase();
+      const base = path.basename(relPosix);
+      const slashIdx = relPosix.indexOf("/");
+      const isRoot = slashIdx === -1;
+      const topDir = isRoot ? "" : relPosix.slice(0, slashIdx);
+
+      let projectTier = 0;
+      if (matchedTopDirs.size > 0) {
+        if (topDir && matchedTopDirs.has(topDir)) projectTier = 0;
+        else if (isRoot) projectTier = 1;
+        else projectTier = 2;
+      }
+
+      let score;
+      if (item.kind === "html-snapshot") {
+        score = 10;
+      } else if (LOW_PRIORITY_DIR_RE.test(lower) || GENERATED_CODE_RE.test(lower)) {
+        score = 9;
+      } else if (CORE_LIB_SRC_DIR_RE.test(lower) && CODE_FILE_RE.test(lower)) {
+        score = boostConnectivityPaths && CONNECTIVITY_PATH_RE.test(lower) ? 1.5 : 2;
+      } else if (SRC_DIR_RE.test(lower) && CODE_FILE_RE.test(lower)) {
+        score = boostConnectivityPaths && CONNECTIVITY_PATH_RE.test(lower) ? 2.5 : 3;
+      } else if (/^package\.json$|^pubspec\.yaml$|^pyproject\.toml$/i.test(base)) {
+        score = 1;
+      } else if (/^readme\.md$/i.test(base) && isRoot) {
+        score = 0;
+      } else if (isRoot && lower.endsWith(".md")) {
+        score = 3;
+      } else if (/^readme\.md$/i.test(base)) {
+        score = 4;
+      } else if (item.kind === "docx" && /(正式|干净|成品|最终|定稿|备案)/.test(relPosix)) {
+        score = 4;
+      } else if (CODE_FILE_RE.test(lower)) {
+        score = 5;
+      } else if (lower.startsWith("docs/") || lower.includes("/docs/")) {
+        score = 6;
+      } else if (item.kind === "docx" && !/(引用|法规|参考|原文)/.test(relPosix)) {
+        score = 6;
+      } else if (item.kind === "text") {
+        score = 7;
+      } else {
+        score = 8;
+      }
+
+      return { projectTier, score };
     };
-    const sa = score(a);
-    const sb = score(b);
-    if (sa !== sb) return sa - sb;
+    const ra = rank(a);
+    const rb = rank(b);
+    if (ra.projectTier !== rb.projectTier) return ra.projectTier - rb.projectTier;
+    if (ra.score !== rb.score) return ra.score - rb.score;
     return a.path.localeCompare(b.path);
   });
 
@@ -638,18 +823,18 @@ export function packProjectMaterials({
   const truncatedFiles = [];
 
   if (filteredCandidates.length > 0) {
-    const headerLines = [
+    const baseHeaderLines = [
       `# 项目脱敏参考材料包：${title}`,
       `- 工作目录：\`${cwd || "(未指定)"}\``,
       `- 打包时间：${now.toLocaleString("zh-CN", { hour12: false })}`,
-      `- 候选文件数：${filteredCandidates.length}`,
+      `- 候选文件数：${filteredCandidates.length}（实际收录：000000）`,
       "",
       "## 目录索引",
-      ...filteredCandidates.map((f, idx) => `${idx + 1}. \`${relOf(f.path)}\`${f.kind === "docx" ? "（Word 正文提取）" : f.kind === "html-snapshot" ? "（网页正文精简）" : ""}`),
       ""
     ];
-    let usedBytes = Buffer.byteLength(headerLines.join("\n"), "utf8");
-    const parts = [...headerLines];
+    const overflowLineReserve = 128;
+    let usedBytes = Buffer.byteLength(baseHeaderLines.join("\n"), "utf8") + overflowLineReserve;
+    const includedEntries = [];
 
     for (let i = 0; i < filteredCandidates.length; i++) {
       const f = filteredCandidates[i];
@@ -674,25 +859,41 @@ export function packProjectMaterials({
         continue;
       }
       const { text: cleanText, count } = redactSecrets(rawText);
-      redactedCount += count;
       const ext = f.kind === "docx" || f.kind === "html-snapshot"
         ? "text"
         : (path.extname(f.path).replace(/^\./, "") || "text");
-      const block = `\n---\n## 文件 ${i + 1}：\`${rel}\`\n\n${formatMarkdownCodeFence(cleanText, ext)}\n`;
-      const blockBytes = Buffer.byteLength(block, "utf8");
-      if (usedBytes + blockBytes > maxBytes) {
+      const seqNum = includedEntries.length + 1;
+      const indexLine = `${seqNum}. \`${rel}\`${f.kind === "docx" ? "（Word 正文提取）" : f.kind === "html-snapshot" ? "（网页正文精简）" : ""}`;
+      const block = `\n---\n## 文件 ${seqNum}：\`${rel}\`\n\n${formatMarkdownCodeFence(cleanText, ext)}\n`;
+      const deltaBytes = Buffer.byteLength(`${indexLine}\n`, "utf8") + Buffer.byteLength(`${block}\n`, "utf8");
+      if (usedBytes + deltaBytes > maxBytes) {
         truncatedFiles.push(rel);
         continue;
       }
-      parts.push(block);
-      usedBytes += blockBytes;
+      usedBytes += deltaBytes;
+      redactedCount += count;
+      includedEntries.push({ rel, indexLine, block, kind: f.kind });
       includedFiles.push(rel);
       if (f.kind === "docx") includedDocxCount += 1;
       if (f.kind === "html-snapshot") includedHtmlSnapshotCount += 1;
     }
 
-    bundlePath = path.join(taskDir, "01_项目脱敏材料包.md");
-    fs.writeFileSync(bundlePath, parts.join("\n"), "utf8");
+    if (includedEntries.length > 0) {
+      const finalHeaderLines = [
+        `# 项目脱敏参考材料包：${title}`,
+        `- 工作目录：\`${cwd || "(未指定)"}\``,
+        `- 打包时间：${now.toLocaleString("zh-CN", { hour12: false })}`,
+        `- 候选文件数：${filteredCandidates.length}（实际收录：${includedEntries.length}）`,
+        "",
+        "## 目录索引",
+        ...includedEntries.map((e) => e.indexLine),
+        ...(truncatedFiles.length > 0 ? [`- *（另有 ${truncatedFiles.length} 个低优先级文件因体积上限略过）*`] : []),
+        ""
+      ];
+      const parts = [...finalHeaderLines, ...includedEntries.map((e) => e.block)];
+      bundlePath = path.join(taskDir, "01_项目脱敏材料包.md");
+      fs.writeFileSync(bundlePath, parts.join("\n"), "utf8");
+    }
   }
 
   const uploadFiles = [];
@@ -2672,6 +2873,8 @@ export async function* executeWebGeminiDirect({
   maxPollRounds = 22,
   extraStreamingRounds = 4,
   pollWindowMs = 42_000,
+  maxRefusalRetries = 1,
+  refusalRetryDelayMs = 3_000,
   writeLog = () => {}
 }) {
   const roleId = normalizeWebGeminiRole(state?.role) || "none";
@@ -2717,6 +2920,8 @@ export async function* executeWebGeminiDirect({
   const effectiveKeepHistory = Boolean(state?.keepHistory) || Boolean(resolvedContinueUrl);
 
   // Step 1: Material packing (explicit files / review diff bundle / full project)
+  const cleanHistoryContext = sanitizeHistoryForWebGemini(historyContext).trim();
+  const packPromptHint = `${String(promptText || "")}\n${cleanHistoryContext.slice(0, 800)}`;
   const explicitFiles = Array.isArray(files)
     ? files
         .map((f) => (f ? (path.isAbsolute(f) ? f : path.resolve(cwd || process.cwd(), f)) : ""))
@@ -2756,7 +2961,8 @@ export async function* executeWebGeminiDirect({
     packResult = packProjectMaterials({
       targets: explicitFiles,
       cwd,
-      title: path.basename(cwd || "指定文件分析")
+      title: path.basename(cwd || "指定文件分析"),
+      promptHint: packPromptHint
     });
     for (const f of packResult.uploadFiles) uploadFiles.push(f);
     const sizeKb = Math.max(1, Math.round((packResult.stats.bundleBytes || 0) / 1024));
@@ -2774,7 +2980,8 @@ export async function* executeWebGeminiDirect({
       packResult = packProjectMaterials({
         targets: attachDecision.targets,
         cwd,
-        title: path.basename(cwd || "项目分析")
+        title: path.basename(cwd || "项目分析"),
+        promptHint: packPromptHint
       });
       for (const f of packResult.uploadFiles) uploadFiles.push(f);
       const sizeKb = Math.max(1, Math.round((packResult.stats.bundleBytes || 0) / 1024));
@@ -2801,12 +3008,58 @@ export async function* executeWebGeminiDirect({
     }
   }
 
+  // Avoid webSearch conflict when attaching a large local code bundle for internal analysis
+  let effectiveWebSearch = Boolean(state?.webSearch);
+  if (
+    effectiveWebSearch &&
+    roleId !== "research" &&
+    Number(packResult?.stats?.bundleBytes || 0) >= 250 * 1024 &&
+    !EXTERNAL_SEARCH_INTENT_RE.test(String(promptText || ""))
+  ) {
+    effectiveWebSearch = false;
+    yield {
+      kind: "progress",
+      text: "💡 检测到随附大体积本地材料包且提问聚焦内部实现，已自动关闭本次联网搜索以防触发谷歌网页端秒拒。\n"
+    };
+  }
+
+  // Auto-supplement latest valid plan/result context for short or subjectless follow-up prompts
+  let autoLatestContext = "";
+  const rawPromptTrimmed = String(promptText || "").trim();
+  const compactPromptLen = rawPromptTrimmed.replace(/\s+/g, "").length;
+  const isShortOrSubjectless = compactPromptLen <= 45 || SHORT_FOLLOWUP_PREFIX_RE.test(rawPromptTrimmed);
+  if (!resolvedContinueUrl && !cleanHistoryContext && cwd && isShortOrSubjectless) {
+    const latestRec = readLatestIndex(cwd)?.latest;
+    const latestSnippet = extractLatestBodySnippet(latestRec, 600);
+    if (latestSnippet) {
+      const latestTitle = String(latestRec?.title || "").trim();
+      autoLatestContext = [
+        "【前序方案背景（自动补齐，供理解当前追问语境）】",
+        ...(latestTitle ? [`主题：${latestTitle}`] : []),
+        latestSnippet,
+        ""
+      ].join("\n");
+    }
+  }
+
   const wrappedPrompt = wrapPromptWithRole(promptText, roleId, {
     hasAttachedMaterials: uploadFiles.length > 0
   });
+  const needsFreeChatGuardrail =
+    roleId === "none" &&
+    (uploadFiles.length > 0 ||
+      Boolean(cleanHistoryContext) ||
+      Boolean(autoLatestContext) ||
+      FREE_CHAT_RISK_ACTION_RE.test(rawPromptTrimmed));
+
   const finalPromptParts = [];
-  if (historyContext && historyContext.trim() && !resolvedContinueUrl) {
-    finalPromptParts.push(`【前文对话背景（仅供参考，请重点回答下方的当前问题）】\n${historyContext.trim()}\n`);
+  if (needsFreeChatGuardrail) {
+    finalPromptParts.push(FREE_CHAT_ADVISOR_GUARDRAIL);
+  }
+  if (cleanHistoryContext && !resolvedContinueUrl) {
+    finalPromptParts.push(`【前文对话背景（仅供参考，请重点回答下方的当前问题）】\n${cleanHistoryContext}\n`);
+  } else if (autoLatestContext) {
+    finalPromptParts.push(autoLatestContext);
   }
   finalPromptParts.push(wrappedPrompt);
   if (uploadFiles.length > 0) {
@@ -2874,173 +3127,223 @@ export async function* executeWebGeminiDirect({
       return;
     }
 
-    // Step 3: Open Gemini in background, configure model/thinking/search/temp-chat, upload files & submit
-    yield {
-      kind: "progress",
-      text: `🧭 正在后台打开 ${resolvedContinueUrl ? "原网页对话续聊" : "gemini.google.com"}（${effectiveKeepHistory ? "保留网页记录" : "无痕临时对话"}），配置 ${targetDesc}${uploadFiles.length > 0 ? ` 并静默上传 ${uploadFiles.length} 份附件` : ""}…\n`
-    };
-
-    queueOutcome.touchedBrowser = true;
-    let setupRes;
-    try {
-      setupRes = await client.runScript(
-        buildSetupAndSendRunCode({
-          model: state?.model || "neon",
-          thinking: state?.thinking || "medium",
-          webSearch: Boolean(state?.webSearch),
-          keepHistory: effectiveKeepHistory,
-          continueUrl: resolvedContinueUrl,
-          uploadFiles,
-          promptText: finalPrompt
-        }),
-        { timeout: 55_000, maxChars: 60_000, signal }
-      );
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      writeLog("web-gemini setup run failed", msg);
-      yield {
-        kind: "blocked",
-        reason: `后台操作网页双子星失败：${msg}。本次未消耗反重力额度，可检查 BrowserOS neo 后重试。`,
-        pageId: null,
-        url: ""
-      };
-      return;
-    }
-
-    if (!setupRes?.ok || setupRes?.blocked) {
-      writeLog("web-gemini setup blocked", setupRes);
-      yield {
-        kind: "blocked",
-        reason: setupRes?.reason || "网页双子星未能提交请求，已保留后台标签页供排查。",
-        pageId: setupRes?.pageId ?? null,
-        url: setupRes?.url || "",
-        canFallbackNewChat: Boolean(setupRes?.canFallbackNewChat)
-      };
-      return;
-    }
-
-    const pageId = setupRes.pageId;
-    const actualLabel = parseActualModelLabel(setupRes.actualPickerLine, modelName, thinkingLabel);
-    writeLog("web-gemini submitted", {
-      pageId,
-      role: roleId,
-      continueUrl: resolvedContinueUrl || "(new)",
-      actualLabel,
-      uploaded: setupRes.uploadedNames,
-      notes: setupRes.notes
-    });
-
-    yield {
-      kind: "progress",
-      text: `🚀 已成功提交给网页双子星（实测生效：**${actualLabel}**${roleId !== "none" ? ` · 角色：${roleInfo.label}` : ""}${setupRes.uploadedNames?.length ? ` · 已挂载附件：${setupRes.uploadedNames.join("、")}` : ""}），正在等待网页端思考与输出…\n`
-    };
-
-    // Step 4: Poll in bounded chunks until generation completes
+    // Step 3 & Step 4: Submit & poll (with bounded silent retry on fast boilerplate refusal inside same queue slot)
+    const retryBudget = Math.max(0, Number(maxRefusalRetries) || 0);
+    let pageId = null;
+    let actualLabel = parseActualModelLabel("", modelName, thinkingLabel);
     let finalBody = "";
     let finalUrl = "";
     let done = false;
+    let finalWebSearch = effectiveWebSearch;
+    let finalKeepHistory = effectiveKeepHistory;
+    let finalContinueUrl = resolvedContinueUrl;
 
-    let totalRounds = maxPollRounds;
-    let extendedStreaming = false;
-    try {
-      for (let round = 1; round <= totalRounds; round++) {
-        if (signal?.aborted) {
-          throw signal.reason ?? new Error("aborted");
-        }
-        const pollRes = await client.runScript(
-          buildPollAndExtractRunCode({
-            pageId,
-            baselineCount: setupRes.baselineCount ?? 0,
-            maxWaitMs: pollWindowMs
+    for (let attempt = 0; attempt <= retryBudget; attempt++) {
+      const isRetry = attempt > 0;
+      const attemptStartedAt = Date.now();
+      const attemptContinueUrl = isRetry ? "" : resolvedContinueUrl;
+      const attemptKeepHistory = isRetry ? Boolean(state?.keepHistory) : effectiveKeepHistory;
+      const attemptWebSearch = isRetry ? false : effectiveWebSearch;
+      const attemptPrompt = isRetry
+        ? (finalPrompt.startsWith(FREE_CHAT_ADVISOR_GUARDRAIL)
+            ? finalPrompt
+            : `${FREE_CHAT_ADVISOR_GUARDRAIL}\n${finalPrompt}`)
+        : finalPrompt;
+
+      finalWebSearch = attemptWebSearch;
+      finalKeepHistory = attemptKeepHistory;
+      finalContinueUrl = attemptContinueUrl;
+
+      yield {
+        kind: "progress",
+        text: `🧭 正在后台打开 ${attemptContinueUrl ? "原网页对话续聊" : "gemini.google.com"}（${attemptKeepHistory ? "保留网页记录" : "无痕临时对话"}），配置 ${targetDesc}${uploadFiles.length > 0 ? ` 并静默上传 ${uploadFiles.length} 份附件` : ""}…\n`
+      };
+
+      queueOutcome.touchedBrowser = true;
+      let setupRes;
+      try {
+        setupRes = await client.runScript(
+          buildSetupAndSendRunCode({
+            model: state?.model || "neon",
+            thinking: state?.thinking || "medium",
+            webSearch: attemptWebSearch,
+            keepHistory: attemptKeepHistory,
+            continueUrl: attemptContinueUrl,
+            uploadFiles,
+            promptText: attemptPrompt
           }),
-          { timeout: Math.min(58_000, pollWindowMs + 14_000), maxChars: 145_000, signal }
+          { timeout: 55_000, maxChars: 60_000, signal }
         );
-        if (pollRes?.blocked) {
-          yield {
-            kind: "blocked",
-            reason: pollRes.reason || "网页端需要人工确认，已保留后台标签页。",
-            pageId,
-            url: pollRes.url || ""
-          };
-          return;
-        }
-        if (pollRes?.done && pollRes.text) {
-          finalBody = cleanExtractedGeminiBody(pollRes.text, setupRes.uploadedNames);
-          finalUrl = pollRes.url || "";
-          done = true;
-          break;
-        }
-        if (pollRes?.stalledEmpty) {
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        writeLog("web-gemini setup run failed", msg);
+        yield {
+          kind: "blocked",
+          reason: `后台操作网页双子星失败：${msg}。本次未消耗反重力额度，可检查 BrowserOS neo 后重试。`,
+          pageId: null,
+          url: ""
+        };
+        return;
+      }
+
+      if (!setupRes?.ok || setupRes?.blocked) {
+        writeLog("web-gemini setup blocked", setupRes);
+        yield {
+          kind: "blocked",
+          reason: setupRes?.reason || "网页双子星未能提交请求，已保留后台标签页供排查。",
+          pageId: setupRes?.pageId ?? null,
+          url: setupRes?.url || "",
+          canFallbackNewChat: Boolean(setupRes?.canFallbackNewChat)
+        };
+        return;
+      }
+
+      pageId = setupRes.pageId;
+      actualLabel = parseActualModelLabel(setupRes.actualPickerLine, modelName, thinkingLabel);
+      writeLog("web-gemini submitted", {
+        pageId,
+        attempt,
+        role: roleId,
+        continueUrl: attemptContinueUrl || "(new)",
+        webSearch: attemptWebSearch,
+        actualLabel,
+        uploaded: setupRes.uploadedNames,
+        notes: setupRes.notes
+      });
+
+      yield {
+        kind: "progress",
+        text: `🚀 已成功提交给网页双子星（实测生效：**${actualLabel}**${roleId !== "none" ? ` · 角色：${roleInfo.label}` : ""}${setupRes.uploadedNames?.length ? ` · 已挂载附件：${setupRes.uploadedNames.join("、")}` : ""}），正在等待网页端思考与输出…\n`
+      };
+
+      finalBody = "";
+      finalUrl = "";
+      done = false;
+
+      let totalRounds = maxPollRounds;
+      let extendedStreaming = false;
+      try {
+        for (let round = 1; round <= totalRounds; round++) {
+          if (signal?.aborted) {
+            throw signal.reason ?? new Error("aborted");
+          }
+          const pollRes = await client.runScript(
+            buildPollAndExtractRunCode({
+              pageId,
+              baselineCount: setupRes.baselineCount ?? 0,
+              maxWaitMs: pollWindowMs
+            }),
+            { timeout: Math.min(58_000, pollWindowMs + 14_000), maxChars: 145_000, signal }
+          );
+          if (pollRes?.blocked) {
+            yield {
+              kind: "blocked",
+              reason: pollRes.reason || "网页端需要人工确认，已保留后台标签页。",
+              pageId,
+              url: pollRes.url || ""
+            };
+            return;
+          }
+          if (pollRes?.done && pollRes.text) {
+            finalBody = cleanExtractedGeminiBody(pollRes.text, setupRes.uploadedNames);
+            finalUrl = pollRes.url || "";
+            done = true;
+            break;
+          }
+          if (pollRes?.stalledEmpty) {
+            yield {
+              kind: "progress",
+              text: `🔎 检测到网页端停止按钮已消失且正文为空（${pollRes.stuckSearching ? "停留在「正在搜索网络」" : "可能发生静默断流"}），正在刷新核验一次…\n`
+            };
+            let reloadCheck = null;
+            try {
+              reloadCheck = await client.runScript(buildReloadAndCheckRunCode(pageId), { timeout: 20_000, signal });
+            } catch {}
+            if (reloadCheck?.ok && (reloadCheck.textLen > 0 || reloadCheck.hasStop)) {
+              yield { kind: "progress", text: `✅ 刷新后恢复检测到输出，继续抓取完整正文…\n` };
+              continue;
+            }
+            const failReason = pollRes.stuckSearching
+              ? "Google 网页端在「正在搜索网络」阶段发生静默断流（刷新后无输出，历史记录可能显示审核失败）。建议**关闭「联网搜索」开关**后重试，审核本地大项目时通常无需联网。"
+              : "Google 网页端本次请求发生静默中断（停止按钮已消失且刷新后无正文），已立即止损避免白等。建议重试或关闭「联网搜索」后再发。";
+            yield {
+              kind: "blocked",
+              reason: failReason,
+              pageId,
+              url: reloadCheck?.url || pollRes.url || "",
+              resultFile: packResult?.resultFile || ""
+            };
+            return;
+          }
+          if (round === totalRounds && !extendedStreaming && Number(pollRes?.partialLen || 0) > 0 && extraStreamingRounds > 0) {
+            totalRounds += extraStreamingRounds;
+            extendedStreaming = true;
+          }
+          const elapsedSec = Math.round((Date.now() - execStartedAt) / 1000);
+          const statusDetail = pollRes?.partialLen > 0
+            ? `已生成约 ${pollRes.partialLen} 字`
+            : (pollRes?.thinkingActive ? "深度思考推演中" : "正在生成中");
           yield {
             kind: "progress",
-            text: `🔎 检测到网页端停止按钮已消失且正文为空（${pollRes.stuckSearching ? "停留在「正在搜索网络」" : "可能发生静默断流"}），正在刷新核验一次…\n`
+            text: `⏳ 网页版 ${actualLabel} 仍在运行（第 ${round}/${totalRounds} 轮 · 已用时 ${elapsedSec} 秒 · ${statusDetail}）…\n`
           };
-          let reloadCheck = null;
-          try {
-            reloadCheck = await client.runScript(buildReloadAndCheckRunCode(pageId), { timeout: 20_000, signal });
-          } catch {}
-          if (reloadCheck?.ok && (reloadCheck.textLen > 0 || reloadCheck.hasStop)) {
-            yield { kind: "progress", text: `✅ 刷新后恢复检测到输出，继续抓取完整正文…\n` };
-            continue;
+        }
+      } catch (err) {
+        if (signal?.aborted) {
+          if (!attemptKeepHistory && pageId != null) {
+            try {
+              await client.runScript(buildClosePageRunCode(pageId), { timeout: 8_000 });
+            } catch {}
           }
-          const failReason = pollRes.stuckSearching
-            ? "Google 网页端在「正在搜索网络」阶段发生静默断流（刷新后无输出，历史记录可能显示审核失败）。建议**关闭「联网搜索」开关**后重试，审核本地大项目时通常无需联网。"
-            : "Google 网页端本次请求发生静默中断（停止按钮已消失且刷新后无正文），已立即止损避免白等。建议重试或关闭「联网搜索」后再发。";
-          yield {
-            kind: "blocked",
-            reason: failReason,
-            pageId,
-            url: reloadCheck?.url || pollRes.url || "",
-            resultFile: packResult?.resultFile || ""
-          };
-          return;
+          throw err;
         }
-        if (round === totalRounds && !extendedStreaming && Number(pollRes?.partialLen || 0) > 0 && extraStreamingRounds > 0) {
-          totalRounds += extraStreamingRounds;
-          extendedStreaming = true;
+        const msg = err instanceof Error ? err.message : String(err);
+        writeLog("web-gemini poll error", msg);
+        yield {
+          kind: "blocked",
+          reason: `等待网页双子星回答时发生异常：${msg}。已保留后台标签页（pageId=${pageId}），你可以直接在 BrowserOS neo 中查看已生成内容。`,
+          pageId,
+          url: ""
+        };
+        return;
+      }
+
+      if (!done || !finalBody) {
+        yield {
+          kind: "blocked",
+          reason: `网页版 ${actualLabel} 思考时间超过预期（已守候 ${Math.round((Date.now() - execStartedAt) / 1000)} 秒仍未完全结束）。已为你保留 BrowserOS neo 后台标签页（pageId=${pageId}），稍后直接发送 \`/web fetch ${pageId}\` 即可一键把写完的正文拉回当前对话并归档。`,
+          pageId,
+          url: finalUrl,
+          resultFile: packResult?.resultFile || ""
+        };
+        return;
+      }
+
+      const attemptElapsedSec = Math.max(1, Math.round((Date.now() - attemptStartedAt) / 1000));
+      if (attempt < retryBudget && attemptElapsedSec <= 60 && isGenericWebGeminiRefusal(finalBody)) {
+        if (!attemptContinueUrl && pageId != null) {
+          try {
+            await client.runScript(buildClosePageRunCode(pageId), { timeout: 10_000, signal });
+          } catch {}
         }
-        const elapsedSec = Math.round((Date.now() - execStartedAt) / 1000);
-        const statusDetail = pollRes?.partialLen > 0
-          ? `已生成约 ${pollRes.partialLen} 字`
-          : (pollRes?.thinkingActive ? "深度思考推演中" : "正在生成中");
+        writeLog("web-gemini fast refusal detected, retrying once", {
+          attempt,
+          attemptElapsedSec,
+          bodyPreview: finalBody.slice(0, 80)
+        });
         yield {
           kind: "progress",
-          text: `⏳ 网页版 ${actualLabel} 仍在运行（第 ${round}/${totalRounds} 轮 · 已用时 ${elapsedSec} 秒 · ${statusDetail}）…\n`
+          text: "🔄 检测到网页端前置门卫误判返回罐头拒答，正在自动切换「纯文本分析护栏 + 关闭联网搜索」静默重试一次…\n"
         };
+        await sleepWithAbort(refusalRetryDelayMs, signal);
+        continue;
       }
-    } catch (err) {
-      if (signal?.aborted) {
-        if (!effectiveKeepHistory && pageId != null) {
-          try {
-            await client.runScript(buildClosePageRunCode(pageId), { timeout: 8_000 });
-          } catch {}
-        }
-        throw err;
-      }
-      const msg = err instanceof Error ? err.message : String(err);
-      writeLog("web-gemini poll error", msg);
-      yield {
-        kind: "blocked",
-        reason: `等待网页双子星回答时发生异常：${msg}。已保留后台标签页（pageId=${pageId}），你可以直接在 BrowserOS neo 中查看已生成内容。`,
-        pageId,
-        url: ""
-      };
-      return;
+
+      break;
     }
 
-    if (!done || !finalBody) {
-      yield {
-        kind: "blocked",
-        reason: `网页版 ${actualLabel} 思考时间超过预期（已守候 ${Math.round((Date.now() - execStartedAt) / 1000)} 秒仍未完全结束）。已为你保留 BrowserOS neo 后台标签页（pageId=${pageId}），稍后直接发送 \`/web fetch ${pageId}\` 即可一键把写完的正文拉回当前对话并归档。`,
-        pageId,
-        url: finalUrl,
-        resultFile: packResult?.resultFile || ""
-      };
-      return;
-    }
-
-    // Step 5: Close temporary tab cleanly when effectiveKeepHistory is false
-    if (!effectiveKeepHistory && pageId != null) {
+    // Step 5: Close temporary tab cleanly when finalKeepHistory is false
+    if (!finalKeepHistory && pageId != null) {
       try {
         await client.runScript(buildClosePageRunCode(pageId), { timeout: 10_000, signal });
       } catch {
@@ -3054,7 +3357,7 @@ export async function* executeWebGeminiDirect({
     const verdict = !isRefusal && (roleId === "review" || /\bVERDICT\s*[:：]/i.test(finalBody))
       ? extractReviewVerdict(finalBody)
       : "UNKNOWN";
-    const savedUrl = effectiveKeepHistory ? (finalUrl || resolvedContinueUrl) : "";
+    const savedUrl = finalKeepHistory ? (finalUrl || finalContinueUrl) : "";
     const resultFile = archiveWebGeminiResult({
       resultFile: packResult?.resultFile || "",
       bundleFile: packResult?.bundlePath || "",
@@ -3067,8 +3370,8 @@ export async function* executeWebGeminiDirect({
       sessionId,
       actualModel: actualLabel,
       actualThinking: thinkingLabel,
-      webSearch: Boolean(state?.webSearch),
-      keepHistory: effectiveKeepHistory,
+      webSearch: finalWebSearch,
+      keepHistory: finalKeepHistory,
       url: savedUrl,
       elapsedSec,
       packStats: packResult?.stats || null

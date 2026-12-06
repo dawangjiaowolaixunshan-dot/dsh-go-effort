@@ -41,6 +41,7 @@ import {
   buildSetupAndSendRunCode,
   isValidGeminiAppUrl,
   isGenericWebGeminiRefusal,
+  sanitizeHistoryForWebGemini,
   createWebGeminiSerialQueue,
   executeWebGeminiDirect
 } from "./web-gemini-runner.js";
@@ -1224,7 +1225,8 @@ test("executeWebGeminiDirect serializes same-account requests FIFO with cooldown
         serverUrl: opts.serverUrl || "http://127.0.0.1:9010/mcp",
         serialQueue: queue,
         clientFactory: makeMockClient(tag, opts.delayMs ?? 45, opts.body || `这是 ${tag} 的完整正常回复内容。`),
-        pollWindowMs: 1000
+        pollWindowMs: 1000,
+        maxRefusalRetries: 0
       })) {
         events.push(ev);
       }
@@ -1428,5 +1430,219 @@ test("serial queue reclaims dead-PID cross-process lockfile and waits for live-P
     assert.equal(fs.existsSync(lockPath), false);
   } finally {
     fs.rmSync(lockDir, { recursive: true, force: true });
+  }
+});
+
+test("isGenericWebGeminiRefusal covers new refusal variants without false positives on technical prose", () => {
+  assert.equal(isGenericWebGeminiRefusal("我是一个语言模型，这超出了我的设计用途。"), true);
+  assert.equal(isGenericWebGeminiRefusal("由于程序代码的局限，我没法办到。"), true);
+  assert.equal(isGenericWebGeminiRefusal("抱歉，由于系统设计的限制，我暂时无法协助处理。"), true);
+  assert.equal(isGenericWebGeminiRefusal("我是一个大型语言模型，超出了我的能力范围。"), true);
+
+  // Must not false-positive on normal technical analysis discussing code limitations
+  const techAnalysis =
+    "由于程序代码的局限性，当前重连状态机在弱网切换时会丢失心跳定时器。\n" +
+    "建议在 reconnect() 入口增加单调递增的 generation 计数，避免旧连接回调覆盖新会话状态。\n" +
+    "同时将指数退避上限设为 15 秒，并在 AppLifecycleState.resumed 时主动触发一次健康探活。\n" +
+    "这样可以彻底消除后台切回后的假在线问题。";
+  assert.equal(isGenericWebGeminiRefusal(techAnalysis), false);
+});
+
+test("sanitizeHistoryForWebGemini and buildCompactHistoryContext scrub local paths, file URLs, and session IDs", () => {
+  const raw = [
+    "请查看 [relay_client.dart](<file:///Users/leidai/Documents/dsh调优/dsh-go/app/lib/relay_client.dart#L10-L45>) 和 [说明](file:///Users/leidai/docs/design.md)。",
+    "还有裸链接 file:///Users/leidai/work/foo.js#L9 以及路径 /Users/leidai/Documents/dsh调优/dsh-go/pubspec.yaml。",
+    "上次在 session-1234abcd-5678-90ef-1234-567890abcdef 里排查过。"
+  ].join("\n");
+
+  const cleaned = sanitizeHistoryForWebGemini(raw);
+  assert.doesNotMatch(cleaned, /file:\/\//i);
+  assert.doesNotMatch(cleaned, /\/Users\/leidai\//);
+  assert.doesNotMatch(cleaned, /session-1234abcd/i);
+  assert.match(cleaned, /`relay_client\.dart#L10-L45`/);
+  assert.match(cleaned, /说明（`design\.md`）/);
+  assert.match(cleaned, /`foo\.js#L9`/);
+  assert.match(cleaned, /Documents\/dsh调优\/dsh-go\/pubspec\.yaml/);
+  assert.match(cleaned, /本地历史会话/);
+
+  const u1 = { id: "u1", role: "user", content: raw, source: { kind: "user" } };
+  const u2 = { id: "u2", role: "user", content: "当前问题", source: { kind: "user" } };
+  const ctx = buildCompactHistoryContext([u1, u2], "u2");
+  assert.doesNotMatch(ctx, /file:\/\//i);
+  assert.doesNotMatch(ctx, /\/Users\/leidai\//);
+  assert.doesNotMatch(ctx, /session-1234abcd/i);
+  assert.match(ctx, /本地历史会话/);
+});
+
+test("executeWebGeminiDirect adds free-chat guardrail, auto-supplements LATEST context, disables webSearch on large bundles, and retries once on fast refusal", async () => {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wg-guard-"));
+  try {
+    // Seed a valid LATEST.json plan so short follow-up prompt auto-supplements it
+    archiveWebGeminiResult({
+      cwd: workDir,
+      title: "dsh-go 弱网重连方案",
+      promptText: "排查重连",
+      body: "核心结论：WebRTC 与 Relay 双通道在 Android 后台休眠后会同时断开，需要在 resumed 回调里先做软冷启重建。",
+      role: "plan",
+      actualModel: "Carbon 高",
+      webSearch: false,
+      keepHistory: false,
+      url: "",
+      elapsedSec: 8
+    });
+
+    // Create a >250KB source file to trigger automatic webSearch backoff
+    const bigSrcDir = path.join(workDir, "src");
+    fs.mkdirSync(bigSrcDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(bigSrcDir, "big_module.js"),
+      "// line padding for large bundle test\n".repeat(7500),
+      "utf8"
+    );
+
+    const capturedSetups = [];
+    let closedPages = [];
+    let attemptNum = 0;
+
+    const clientFactory = () => ({
+      async initialize() {},
+      async callTool() {},
+      async runScript(code) {
+        if (code.includes("browser.open")) {
+          attemptNum += 1;
+          const sepIdx = code.lastIndexOf("})(");
+          if (sepIdx >= 0) {
+            const jsonStr = code.slice(sepIdx + 3, code.lastIndexOf(");"));
+            capturedSetups.push(JSON.parse(jsonStr));
+          }
+          return {
+            ok: true,
+            pageId: 200 + attemptNum,
+            baselineCount: 0,
+            actualPickerLine: '当前模式为“Carbon 高”',
+            uploadedNames: [],
+            notes: []
+          };
+        }
+        if (code.includes("message-content")) {
+          if (attemptNum === 1) {
+            return {
+              done: true,
+              text: "由于程序代码的局限，我没法办到。",
+              url: "https://gemini.google.com/app/refusal1"
+            };
+          }
+          return {
+            done: true,
+            text: "基于前序方案与随附代码，建议在 resumed 时统一清理旧 Socket 并重置退避计时器。",
+            url: "https://gemini.google.com/app/recovered2"
+          };
+        }
+        if (code.includes("page.close()")) {
+          const idMatch = code.match(/browser\.page\((\d+)\)/);
+          if (idMatch) closedPages.push(Number(idMatch[1]));
+          return { ok: true };
+        }
+        return { ok: true };
+      }
+    });
+
+    const events = [];
+    for await (const ev of executeWebGeminiDirect({
+      promptText: "还是不行 总是时不时连不上",
+      cwd: workDir,
+      state: {
+        role: "none",
+        model: "carbon",
+        thinking: "high",
+        webSearch: true,
+        attachProject: true,
+        keepHistory: false
+      },
+      bypassQueue: true,
+      clientFactory,
+      pollWindowMs: 1000,
+      maxRefusalRetries: 1,
+      refusalRetryDelayMs: 20
+    })) {
+      events.push(ev);
+    }
+
+    const progressAll = events.filter((e) => e.kind === "progress").map((e) => e.text).join("");
+    assert.match(progressAll, /自动关闭本次联网搜索/);
+    assert.match(progressAll, /静默重试一次/);
+
+    assert.equal(capturedSetups.length, 2);
+    // Attempt 1: guardrail + auto-supplemented LATEST context + webSearch forced false
+    assert.equal(capturedSetups[0].webSearch, false);
+    assert.match(capturedSetups[0].promptText, /【顾问说明：你只需作为纯文本技术与业务顾问/);
+    assert.match(capturedSetups[0].promptText, /【前序方案背景（自动补齐，供理解当前追问语境）】/);
+    assert.match(capturedSetups[0].promptText, /WebRTC 与 Relay 双通道/);
+    // Attempt 2: webSearch false + fresh chat (continueUrl empty) + old page closed
+    assert.equal(capturedSetups[1].webSearch, false);
+    assert.equal(capturedSetups[1].continueUrl, "");
+    assert.ok(closedPages.includes(201), "first refused tab should be closed before retry");
+
+    const doneEv = events.find((e) => e.kind === "done");
+    assert.equal(doneEv?.isRefusal, false);
+    assert.equal(doneEv?.latestUpdated, true);
+    assert.match(doneEv?.body || "", /重置退避计时器/);
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("packProjectMaterials filters noise/licenses, prioritizes matched subproject & source dirs, and aligns index with included files", () => {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wg-smartpack-"));
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wg-smartpack-out-"));
+  try {
+    // Matched subproject: dsh-go
+    fs.mkdirSync(path.join(workDir, "dsh-go", "app", "lib"), { recursive: true });
+    fs.mkdirSync(path.join(workDir, "dsh-go", "app", "assets"), { recursive: true });
+    fs.mkdirSync(path.join(workDir, "dsh-go", "licenses"), { recursive: true });
+    fs.writeFileSync(path.join(workDir, "dsh-go", "app", "lib", "reconnect.dart"), "class ReconnectManager { void run() {} }\n", "utf8");
+    fs.writeFileSync(path.join(workDir, "dsh-go", "app", "assets", "big_asset.txt"), "A".repeat(4000), "utf8");
+    fs.writeFileSync(path.join(workDir, "dsh-go", "licenses", "webrtc-150.7871.04.md"), "Apache License\n".repeat(200), "utf8");
+    fs.writeFileSync(path.join(workDir, "dsh-go", "app", "lib", "old_backup.dart.bak"), "old backup\n", "utf8");
+    fs.writeFileSync(path.join(workDir, "dsh-go", "app", "lib", "bundle.min.js"), "console.log(1);\n", "utf8");
+    fs.writeFileSync(path.join(workDir, "dsh-go", "LICENSE"), "MIT License\n", "utf8");
+
+    // Unmatched sibling subproject: other-tool
+    fs.mkdirSync(path.join(workDir, "other-tool", "src"), { recursive: true });
+    fs.writeFileSync(path.join(workDir, "other-tool", "src", "unrelated.js"), "X".repeat(6000), "utf8");
+
+    // Tight maxBytes so unrelated sibling overflows and index must strictly match included entries
+    const packed = packProjectMaterials({
+      targets: [workDir],
+      cwd: workDir,
+      title: "SmartPack",
+      promptHint: "还是不行 总是时不时连不上",
+      maxBytes: 3000,
+      archiveRoot: outDir
+    });
+
+    const content = fs.readFileSync(packed.bundlePath, "utf8");
+    assert.ok(packed.stats.bundleBytes <= 3000, `bundleBytes ${packed.stats.bundleBytes} should fit maxBytes`);
+    assert.match(content, /dsh-go\/app\/lib\/reconnect\.dart/);
+    assert.doesNotMatch(content, /webrtc-150\.7871\.04\.md/);
+    assert.doesNotMatch(content, /old_backup\.dart\.bak/);
+    assert.doesNotMatch(content, /bundle\.min\.js/);
+    assert.doesNotMatch(content, /MIT License/);
+
+    // Directory index entries must equal actual included count and align 1..N with "## 文件 k："
+    const indexSection = content.split("## 目录索引\n")[1]?.split("\n---\n")[0] || "";
+    const indexEntries = indexSection.split("\n").filter((l) => /^\d+\.\s+`/.test(l));
+    const fileHeaders = [...content.matchAll(/^## 文件 (\d+)：/gm)].map((m) => Number(m[1]));
+    assert.equal(indexEntries.length, packed.stats.includedCount);
+    assert.equal(fileHeaders.length, packed.stats.includedCount);
+    assert.deepEqual(
+      fileHeaders,
+      Array.from({ length: packed.stats.includedCount }, (_, i) => i + 1)
+    );
+    assert.ok(packed.stats.truncatedCount > 0);
+    assert.match(indexSection, /另有 \d+ 个低优先级文件因体积上限略过/);
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+    fs.rmSync(outDir, { recursive: true, force: true });
   }
 });

@@ -9,13 +9,20 @@ import {
   getWebGeminiRoleInfo,
   isValidGeminiAppUrl,
   isGenericWebGeminiRefusal,
+  sanitizeHistoryForWebGemini,
   readLatestIndex,
   redactSecrets,
   executeWebGeminiDirect,
   fetchWebGeminiPage
 } from "./web-gemini-runner.js";
 
-export { WEB_GEMINI_ROLES, normalizeWebGeminiRole, getWebGeminiRoleInfo, isGenericWebGeminiRefusal };
+export {
+  WEB_GEMINI_ROLES,
+  normalizeWebGeminiRole,
+  getWebGeminiRoleInfo,
+  isGenericWebGeminiRefusal,
+  sanitizeHistoryForWebGemini
+};
 
 export const OUTSOURCE_API_PATH = "/api/dsh-go-effort/outsource";
 export const OUTSOURCE_PENDING_SESSION = "__pending__";
@@ -509,12 +516,13 @@ export function buildCompactHistoryContext(messages, currentUserMsgId, maxChars 
     if (!m) continue;
     if (currentUserMsgId && m.id === currentUserMsgId) continue;
     if (m.role === "user" && isRealUserMessage(m)) {
-      const t = extractMessageText(m);
+      const t = sanitizeHistoryForWebGemini(extractMessageText(m)).trim();
       if (t) pairs.push(`用户：${t.slice(0, 600)}`);
     } else if (m.role === "assistant") {
-      const t = stripInternalWebGeminiFooter(extractMessageText(m));
-      if (t && !isGenericWebGeminiRefusal(t)) {
-        pairs.push(`助手：${t.slice(0, 900)}`);
+      const rawAssistant = stripInternalWebGeminiFooter(extractMessageText(m));
+      if (rawAssistant && !isGenericWebGeminiRefusal(rawAssistant)) {
+        const t = sanitizeHistoryForWebGemini(rawAssistant).trim();
+        if (t) pairs.push(`助手：${t.slice(0, 900)}`);
       }
     }
   }
