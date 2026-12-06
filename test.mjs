@@ -958,8 +958,13 @@ test("isGenericWebGeminiRefusal detects boilerplate refusals and prevents overwr
   assert.equal(isGenericWebGeminiRefusal("抱歉，我只是一个语言模型，无法协助完成此操作。"), true);
   assert.equal(isGenericWebGeminiRefusal("我只会生成文本，你提出的问题超出了我的程序逻辑范畴。"), true);
   assert.equal(isGenericWebGeminiRefusal("我是一个文本 AI，这超出了我的能力范围。"), true);
+  assert.equal(isGenericWebGeminiRefusal("我是一个语言模型，这超出了我的设计用途。"), true);
+  assert.equal(isGenericWebGeminiRefusal("由于程序代码的局限，我没法办到。"), true);
+  assert.equal(isGenericWebGeminiRefusal("由于程序代码的局限，我无法办到。"), true);
+  assert.equal(isGenericWebGeminiRefusal("由于程序代码的局限，我无法完成。"), true);
   assert.equal(isGenericWebGeminiRefusal("I'm just a language model and can't help with that."), true);
   assert.equal(isGenericWebGeminiRefusal("我只是一个语言模型，下面我为你整理一份完整的背单词方案。"), false);
+  assert.equal(isGenericWebGeminiRefusal("由于程序代码的局限，旧架构无法直接热更新，建议通过独立隔离层和探活机制分阶段重构来解决断连问题。"), false);
   assert.equal(isGenericWebGeminiRefusal("这是一个完整的四年级背单词比赛 HTML 规划方案，分为词库导入、听音拼写、错词本三个核心模块。"), false);
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wg-refusal-"));
