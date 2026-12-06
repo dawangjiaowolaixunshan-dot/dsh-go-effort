@@ -40,7 +40,9 @@ import {
   archiveWebGeminiResult,
   buildSetupAndSendRunCode,
   isValidGeminiAppUrl,
-  isGenericWebGeminiRefusal
+  isGenericWebGeminiRefusal,
+  createWebGeminiSerialQueue,
+  executeWebGeminiDirect
 } from "./web-gemini-runner.js";
 import {
   extractMessageText,
@@ -951,9 +953,13 @@ test("extractMessageText and buildCompactHistoryContext strip reasoning, tool lo
 
 test("isGenericWebGeminiRefusal detects boilerplate refusals and prevents overwriting LATEST.json", () => {
   assert.equal(isGenericWebGeminiRefusal("我只是一个语言模型，理解不了这个问题，因此没法帮上忙。"), true);
+  assert.equal(isGenericWebGeminiRefusal("我只是一个语言模型，不具备这方面的信息或能力，因此没法帮到你。"), true);
+  assert.equal(isGenericWebGeminiRefusal("请恕我爱莫能助，我只是一个语言模型，不能理解或回复你的这个问题。"), true);
+  assert.equal(isGenericWebGeminiRefusal("抱歉，我只是一个语言模型，无法协助完成此操作。"), true);
   assert.equal(isGenericWebGeminiRefusal("我只会生成文本，你提出的问题超出了我的程序逻辑范畴。"), true);
   assert.equal(isGenericWebGeminiRefusal("我是一个文本 AI，这超出了我的能力范围。"), true);
   assert.equal(isGenericWebGeminiRefusal("I'm just a language model and can't help with that."), true);
+  assert.equal(isGenericWebGeminiRefusal("我只是一个语言模型，下面我为你整理一份完整的背单词方案。"), false);
   assert.equal(isGenericWebGeminiRefusal("这是一个完整的四年级背单词比赛 HTML 规划方案，分为词库导入、听音拼写、错词本三个核心模块。"), false);
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wg-refusal-"));
@@ -1151,5 +1157,271 @@ test("web-gemini-cli.mjs supports --help, --version, --dry-run --json, and --lat
     assert.ok(latestRaw.length < 2500, "stdout must remain compact and never dump full multi-KB body");
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("executeWebGeminiDirect serializes same-account requests FIFO with cooldown buffer and keeps distinct accounts independent", async () => {
+  const lockDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wg-queue-"));
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wg-work-"));
+  try {
+    const queue = createWebGeminiSerialQueue({
+      lockDir,
+      cooldownMs: 70,
+      refusalCooldownMs: 140,
+      fileLockPollMs: 15,
+      heartbeatMs: 0
+    });
+
+    let activeCount = 0;
+    let maxConcurrent = 0;
+    const timeline = [];
+    const timestamps = {};
+
+    const makeMockClient = (tag, delayMs, responseText) => () => ({
+      async initialize() {},
+      async callTool() {},
+      async runScript(code) {
+        if (code.includes("browser.open")) {
+          activeCount += 1;
+          maxConcurrent = Math.max(maxConcurrent, activeCount);
+          timeline.push(`start:${tag}`);
+          timestamps[`start:${tag}`] = Date.now();
+          await new Promise((r) => setTimeout(r, delayMs));
+          return {
+            ok: true,
+            pageId: 100,
+            baselineCount: 0,
+            actualPickerLine: '当前模式为“Neon 中”',
+            uploadedNames: [],
+            notes: []
+          };
+        }
+        if (code.includes("message-content")) {
+          timeline.push(`end:${tag}`);
+          timestamps[`end:${tag}`] = Date.now();
+          activeCount -= 1;
+          return {
+            done: true,
+            text: responseText,
+            url: `https://gemini.google.com/app/${tag}`
+          };
+        }
+        return { ok: true };
+      }
+    });
+
+    const collect = async (tag, opts) => {
+      const events = [];
+      for await (const ev of executeWebGeminiDirect({
+        promptText: `任务 ${tag}`,
+        cwd: workDir,
+        state: { model: "neon", thinking: "medium", webSearch: false, keepHistory: true, attachProject: false },
+        serverUrl: opts.serverUrl || "http://127.0.0.1:9010/mcp",
+        serialQueue: queue,
+        clientFactory: makeMockClient(tag, opts.delayMs ?? 45, opts.body || `这是 ${tag} 的完整正常回复内容。`),
+        pollWindowMs: 1000
+      })) {
+        events.push(ev);
+      }
+      return events;
+    };
+
+    const pA = collect("A", { delayMs: 60 });
+    await new Promise((r) => setTimeout(r, 12));
+    const pB = collect("B", { delayMs: 30, body: "我只是一个语言模型，不具备这方面的信息或能力，因此没法帮到你。" });
+    await new Promise((r) => setTimeout(r, 12));
+    const pC = collect("C", { delayMs: 25 });
+
+    const [evA, evB, evC] = await Promise.all([pA, pB, pC]);
+
+    assert.equal(maxConcurrent, 1, "same account requests must never overlap");
+    assert.deepEqual(timeline, ["start:A", "end:A", "start:B", "end:B", "start:C", "end:C"]);
+    assert.ok(timestamps["start:B"] - timestamps["end:A"] >= 50, "normal cooldown should separate A and B");
+    assert.ok(timestamps["start:C"] - timestamps["end:B"] >= 110, "refusal cooldown should separate B and C");
+
+    const textB = evB.filter((e) => e.kind === "progress").map((e) => e.text).join("");
+    const textC = evC.filter((e) => e.kind === "progress").map((e) => e.text).join("");
+    assert.match(textB, /排在第 1 位自动等待/);
+    assert.match(textB, /轮到当前任务执行/);
+    assert.match(textB, /温和缓冲/);
+    assert.match(textC, /排在第 2 位自动等待/);
+    assert.match(textC, /罐头拒答，温和缓冲/);
+
+    const doneB = evB.find((e) => e.kind === "done");
+    assert.equal(doneB?.isRefusal, true);
+    assert.equal(doneB?.latestUpdated, false);
+    assert.equal(evA.find((e) => e.kind === "done")?.latestUpdated, true);
+    assert.equal(evC.find((e) => e.kind === "done")?.latestUpdated, true);
+
+    assert.deepEqual(queue.getStatus("http://127.0.0.1:9010/mcp"), {
+      key: "http://127.0.0.1:9010/mcp",
+      busy: false,
+      activeLabel: "",
+      waitingCount: 0,
+      cooldownRemainMs: queue.getStatus("http://127.0.0.1:9010/mcp").cooldownRemainMs
+    });
+
+    // Different MCP endpoint (distinct account) should run concurrently without blocking
+    let dualActive = 0;
+    let dualMax = 0;
+    const dualQueue = createWebGeminiSerialQueue({ lockDir, cooldownMs: 0, fileLockPollMs: 15, heartbeatMs: 0 });
+    const runDual = async (url, tag) => {
+      const gen = dualQueue.acquire({ key: url, label: tag });
+      let lease;
+      for (;;) {
+        const s = await gen.next();
+        if (s.done) { lease = s.value; break; }
+      }
+      dualActive += 1;
+      dualMax = Math.max(dualMax, dualActive);
+      await new Promise((r) => setTimeout(r, 50));
+      dualActive -= 1;
+      lease.release({ touchedBrowser: false });
+    };
+    await Promise.all([
+      runDual("http://127.0.0.1:9011/mcp", "acc1"),
+      runDual("http://127.0.0.1:9012/mcp", "acc2")
+    ]);
+    assert.equal(dualMax, 2, "distinct accounts should not block each other");
+  } finally {
+    fs.rmSync(lockDir, { recursive: true, force: true });
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("serial queue handles abort while waiting, releases lock on errors, and skips cooldown when browser untouched", async () => {
+  const lockDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wg-abort-"));
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wg-abort-work-"));
+  try {
+    const queue = createWebGeminiSerialQueue({
+      lockDir,
+      cooldownMs: 250,
+      fileLockPollMs: 15,
+      heartbeatMs: 0
+    });
+
+    const acquireLease = async (label, signal) => {
+      const progress = [];
+      const gen = queue.acquire({ key: "http://127.0.0.1:9020/mcp", label, signal });
+      for (;;) {
+        const step = await gen.next();
+        if (step.done) return { lease: step.value, progress };
+        progress.push(step.value.text);
+      }
+    };
+
+    const first = await acquireLease("task-1");
+    const abortB = new AbortController();
+    const pSecond = acquireLease("task-2", abortB.signal);
+    await new Promise((r) => setTimeout(r, 15));
+    const pThird = acquireLease("task-3");
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(queue.getStatus("http://127.0.0.1:9020/mcp").waitingCount, 2);
+
+    // Abort task-2 while queued
+    abortB.abort(new Error("user stopped"));
+    await assert.rejects(pSecond, /user stopped/);
+    assert.equal(queue.getStatus("http://127.0.0.1:9020/mcp").waitingCount, 1);
+
+    // Release task-1 without touching browser -> task-3 starts promptly without cooldown
+    const releasedAt = Date.now();
+    first.lease.release({ touchedBrowser: false });
+    const third = await pThird;
+    assert.ok(Date.now() - releasedAt < 120, "untouched browser should skip cooldown");
+    third.lease.release({ touchedBrowser: false });
+
+    assert.equal(queue.getStatus("http://127.0.0.1:9020/mcp").busy, false);
+    assert.equal(queue.getStatus("http://127.0.0.1:9020/mcp").waitingCount, 0);
+
+    // MCP connection failure must release slot and leave cooldown untouched
+    const eventsFail = [];
+    for await (const ev of executeWebGeminiDirect({
+      promptText: "连接失败测试",
+      cwd: workDir,
+      state: { model: "neon", thinking: "medium", attachProject: false },
+      serverUrl: "http://127.0.0.1:9020/mcp",
+      serialQueue: queue,
+      clientFactory: () => ({
+        async initialize() { throw new Error("ECONNREFUSED"); }
+      })
+    })) {
+      eventsFail.push(ev);
+    }
+    assert.equal(eventsFail.at(-1)?.kind, "blocked");
+    const st = queue.getStatus("http://127.0.0.1:9020/mcp");
+    assert.equal(st.busy, false);
+    assert.equal(st.cooldownRemainMs, 0);
+  } finally {
+    fs.rmSync(lockDir, { recursive: true, force: true });
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("serial queue reclaims dead-PID cross-process lockfile and waits for live-PID lockfile", async () => {
+  const lockDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wg-xproc-"));
+  try {
+    const key = "http://127.0.0.1:9030/mcp";
+    const alivePids = new Set([424242]);
+    const queue = createWebGeminiSerialQueue({
+      lockDir,
+      cooldownMs: 0,
+      fileLockPollMs: 20,
+      heartbeatMs: 0,
+      isProcessAlive: (pid) => alivePids.has(pid)
+    });
+
+    // Probe lockfile path once by acquiring and releasing
+    const probeGen = queue.acquire({ key, label: "probe" });
+    const probeStep = await probeGen.next();
+    assert.equal(probeStep.done, true);
+    const lockFiles = fs.readdirSync(lockDir).filter((f) => f.endsWith(".lock"));
+    assert.equal(lockFiles.length, 1);
+    const lockPath = path.join(lockDir, lockFiles[0]);
+    probeStep.value.release({ touchedBrowser: false });
+    assert.equal(fs.existsSync(lockPath), false);
+
+    // 1. Dead PID lockfile should be reclaimed immediately
+    fs.writeFileSync(lockPath, JSON.stringify({
+      token: "dead-token",
+      pid: 999999,
+      label: "crashed-cli",
+      key,
+      createdAt: Date.now()
+    }), "utf8");
+
+    const reclaimGen = queue.acquire({ key, label: "fresh-run" });
+    const reclaimStep = await reclaimGen.next();
+    assert.equal(reclaimStep.done, true, "dead-PID lock should be reclaimed without waiting");
+    reclaimStep.value.release({ touchedBrowser: false });
+    assert.equal(fs.existsSync(lockPath), false);
+
+    // 2. Live PID lockfile should make caller wait until external lock is removed
+    fs.writeFileSync(lockPath, JSON.stringify({
+      token: "live-token",
+      pid: 424242,
+      label: "other-cli",
+      key,
+      createdAt: Date.now()
+    }), "utf8");
+
+    setTimeout(() => {
+      try { fs.unlinkSync(lockPath); } catch {}
+    }, 60);
+
+    const progress = [];
+    const waitGen = queue.acquire({ key, label: "dsh-run" });
+    let lease;
+    for (;;) {
+      const step = await waitGen.next();
+      if (step.done) { lease = step.value; break; }
+      progress.push(step.value.text);
+    }
+    assert.ok(progress.some((t) => t.includes("另一个进程") && t.includes("other-cli")));
+    assert.ok(progress.some((t) => t.includes("轮到当前任务执行")));
+    lease.release({ touchedBrowser: false });
+    assert.equal(fs.existsSync(lockPath), false);
+  } finally {
+    fs.rmSync(lockDir, { recursive: true, force: true });
   }
 });

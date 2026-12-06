@@ -1,9 +1,17 @@
 import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 export const DEFAULT_MCP_URL = "http://127.0.0.1:9010/mcp";
+export const DEFAULT_WEB_GEMINI_COOLDOWN_MS = 10_000;
+export const DEFAULT_WEB_GEMINI_REFUSAL_COOLDOWN_MS = 20_000;
+const DEFAULT_QUEUE_LOCK_DIR = path.join(os.homedir(), ".dsh", "cache", "web-gemini-queue");
+const DEFAULT_STALE_LOCK_MS = 35 * 60_000;
+const DEFAULT_CORRUPT_LOCK_GRACE_MS = 5_000;
+const DEFAULT_FILE_LOCK_POLL_MS = 1_000;
+const DEFAULT_QUEUE_HEARTBEAT_MS = 30_000;
 const RESULT_BEGIN = "__DGE_WG_JSON_BEGIN__";
 const RESULT_END = "__DGE_WG_JSON_END__";
 
@@ -273,7 +281,7 @@ export function isGenericWebGeminiRefusal(bodyText) {
   const compact = s.replace(/\s+/g, " ");
   if (compact.split("\n").length > 3) return false;
   return (
-    /^我只是一个语言模型[，,。.!！\s]*(理解不了|无法|没法|不能|暂时无法|帮不上)/.test(compact) ||
+    /^(?:(?:很抱歉|抱歉|对不起|请恕我爱莫能助)[，,。.!！\s]*)?我只是一个语言模型[，,。.!！\s]*(理解不了|不具备|无法|没法|不能|暂时无法|帮不上)/.test(compact) ||
     /^我只会生成文本[，,。.!！\s]*(你提出的|这|该问题)?.*(超出|无法|没法|不能|帮不上)/.test(compact) ||
     /^我是一个文本\s*AI[，,。.!！\s]*(这|该问题)?.*(超出|无法|没法|不能|帮不上)/.test(compact) ||
     /^作为(一个)?(大型)?语言模型[，,。.!！\s]*我(暂时)?(无法|不能|没法|帮不上|无法协助|无法处理)/.test(compact) ||
@@ -2138,6 +2146,504 @@ export function parseActualModelLabel(pickerLine, fallbackModelName, fallbackThi
   return fallbackThinkingLabel ? `${fallbackModelName} · ${fallbackThinkingLabel}` : fallbackModelName;
 }
 
+const HELD_PROCESS_LOCKS = new Map();
+let exitCleanupRegistered = false;
+
+function ensureExitLockCleanup() {
+  if (exitCleanupRegistered) return;
+  exitCleanupRegistered = true;
+  process.once("exit", () => {
+    for (const [lockPath, token] of HELD_PROCESS_LOCKS.entries()) {
+      try {
+        const raw = fs.readFileSync(lockPath, "utf8");
+        const parsed = JSON.parse(raw);
+        if (parsed?.token === token) {
+          fs.unlinkSync(lockPath);
+        }
+      } catch {
+        // Ignore cleanup failures during exit
+      }
+    }
+    HELD_PROCESS_LOCKS.clear();
+  });
+}
+
+function makeAbortError(signal) {
+  if (signal?.reason instanceof Error) return signal.reason;
+  if (signal?.reason !== undefined && signal?.reason !== null && String(signal.reason).trim()) {
+    const err = new Error(String(signal.reason));
+    err.name = "AbortError";
+    return err;
+  }
+  const err = new Error("aborted");
+  err.name = "AbortError";
+  return err;
+}
+
+function sleepWithAbort(ms, signal) {
+  const delay = Math.max(0, Number(ms) || 0);
+  if (signal?.aborted) {
+    return Promise.reject(makeAbortError(signal));
+  }
+  if (delay === 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(makeAbortError(signal));
+    };
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, delay);
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+}
+
+function defaultIsProcessAlive(pid) {
+  const num = Number(pid);
+  if (!Number.isInteger(num) || num <= 0) return false;
+  try {
+    process.kill(num, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+function normalizeQueueKey(rawKey) {
+  const s = String(rawKey || DEFAULT_MCP_URL).trim().toLowerCase().replace(/\/+$/, "");
+  return s || DEFAULT_MCP_URL;
+}
+
+function hashQueueKey(key) {
+  return crypto.createHash("sha256").update(String(key)).digest("hex").slice(0, 12);
+}
+
+/**
+ * Create a per-account (per BrowserOS MCP endpoint) FIFO serial queue with
+ * optional cross-process lockfile coordination and gentle inter-task cooldown.
+ */
+export function createWebGeminiSerialQueue({
+  lockDir = DEFAULT_QUEUE_LOCK_DIR,
+  enableFileLock = true,
+  cooldownMs = DEFAULT_WEB_GEMINI_COOLDOWN_MS,
+  refusalCooldownMs = DEFAULT_WEB_GEMINI_REFUSAL_COOLDOWN_MS,
+  staleLockMs = DEFAULT_STALE_LOCK_MS,
+  corruptLockGraceMs = DEFAULT_CORRUPT_LOCK_GRACE_MS,
+  fileLockPollMs = DEFAULT_FILE_LOCK_POLL_MS,
+  heartbeatMs = DEFAULT_QUEUE_HEARTBEAT_MS,
+  isProcessAlive = defaultIsProcessAlive,
+  now = () => Date.now()
+} = {}) {
+  const buckets = new Map();
+
+  const getBucket = (key) => {
+    const k = normalizeQueueKey(key);
+    let b = buckets.get(k);
+    if (!b) {
+      b = {
+        key: k,
+        active: null,
+        waiters: [],
+        cooldownUntil: 0,
+        lastWasRefusal: false
+      };
+      buckets.set(k, b);
+    }
+    return b;
+  };
+
+  const getLockPaths = (key) => {
+    const slug = hashQueueKey(key);
+    return {
+      lockPath: path.join(lockDir, `web-gemini-slot-${slug}.lock`),
+      cooldownPath: path.join(lockDir, `web-gemini-slot-${slug}.cooldown.json`)
+    };
+  };
+
+  const readCrossProcessCooldown = (cooldownPath) => {
+    if (!enableFileLock || !lockDir) return { until: 0, isRefusal: false };
+    try {
+      const raw = fs.readFileSync(cooldownPath, "utf8");
+      const parsed = JSON.parse(raw);
+      const until = Number(parsed?.until) || 0;
+      return { until, isRefusal: Boolean(parsed?.isRefusal) };
+    } catch {
+      return { until: 0, isRefusal: false };
+    }
+  };
+
+  const writeCrossProcessCooldown = (cooldownPath, until, isRefusal) => {
+    if (!enableFileLock || !lockDir || !(until > 0)) return;
+    try {
+      fs.mkdirSync(lockDir, { recursive: true });
+      const tmpPath = `${cooldownPath}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify({ until, isRefusal: Boolean(isRefusal), pid: process.pid }), "utf8");
+      fs.renameSync(tmpPath, cooldownPath);
+    } catch {
+      // Non-fatal: in-process cooldown remains active
+    }
+  };
+
+  const tryAcquireFileLock = (lockPath, entry, writeLog) => {
+    if (!enableFileLock || !lockDir) return { acquired: true, disabled: true, holder: null };
+    try {
+      fs.mkdirSync(lockDir, { recursive: true });
+    } catch (err) {
+      writeLog?.("web-gemini queue lockDir unavailable, falling back to in-process queue", String(err?.message || err));
+      return { acquired: true, disabled: true, holder: null };
+    }
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const fd = fs.openSync(lockPath, "wx", 0o600);
+        try {
+          const payload = JSON.stringify({
+            token: entry.token,
+            pid: process.pid,
+            label: entry.label,
+            key: entry.key,
+            createdAt: now()
+          });
+          fs.writeFileSync(fd, payload, "utf8");
+        } finally {
+          fs.closeSync(fd);
+        }
+        ensureExitLockCleanup();
+        HELD_PROCESS_LOCKS.set(lockPath, entry.token);
+        return { acquired: true, disabled: false, holder: null };
+      } catch (err) {
+        if (err?.code !== "EEXIST") {
+          writeLog?.("web-gemini queue lockfile error, falling back to in-process queue", String(err?.message || err));
+          return { acquired: true, disabled: true, holder: null };
+        }
+        // Inspect existing lock for stale/dead owner
+        let holder = null;
+        let shouldReclaim = false;
+        let reclaimReason = "";
+        try {
+          const raw = fs.readFileSync(lockPath, "utf8");
+          const parsed = JSON.parse(raw);
+          holder = parsed;
+          const age = now() - (Number(parsed?.createdAt) || 0);
+          const ownerPid = Number(parsed?.pid);
+          if (ownerPid > 0 && ownerPid !== process.pid && !isProcessAlive(ownerPid)) {
+            shouldReclaim = true;
+            reclaimReason = `dead-pid:${ownerPid}`;
+          } else if (staleLockMs > 0 && age > staleLockMs) {
+            shouldReclaim = true;
+            reclaimReason = `stale-age:${Math.round(age / 1000)}s`;
+          }
+        } catch (readErr) {
+          if (readErr?.code === "ENOENT") {
+            continue;
+          }
+          try {
+            const st = fs.statSync(lockPath);
+            if (now() - st.mtimeMs > corruptLockGraceMs) {
+              shouldReclaim = true;
+              reclaimReason = "corrupt-lock";
+            }
+          } catch (statErr) {
+            if (statErr?.code === "ENOENT") continue;
+          }
+        }
+        if (shouldReclaim) {
+          try {
+            fs.unlinkSync(lockPath);
+            writeLog?.("web-gemini queue reclaimed stale lockfile", { lockPath, reason: reclaimReason });
+          } catch (unlinkErr) {
+            if (unlinkErr?.code !== "ENOENT") {
+              return { acquired: false, disabled: false, holder };
+            }
+          }
+          continue;
+        }
+        return { acquired: false, disabled: false, holder };
+      }
+    }
+    return { acquired: false, disabled: false, holder: null };
+  };
+
+  const releaseFileLock = (lockPath, token) => {
+    if (!lockPath || !token) return;
+    if (HELD_PROCESS_LOCKS.get(lockPath) === token) {
+      HELD_PROCESS_LOCKS.delete(lockPath);
+    }
+    try {
+      const raw = fs.readFileSync(lockPath, "utf8");
+      const parsed = JSON.parse(raw);
+      if (parsed?.token === token) {
+        fs.unlinkSync(lockPath);
+      }
+    } catch {
+      // Already removed or unreadable
+    }
+  };
+
+  const pumpBucket = (bucket) => {
+    if (bucket.active) return;
+    while (bucket.waiters.length > 0) {
+      const next = bucket.waiters.shift();
+      if (next.cancelled) continue;
+      bucket.active = next.entry;
+      next.resolve();
+      return;
+    }
+  };
+
+  async function* acquire({ key = DEFAULT_MCP_URL, label = "网页直通任务", signal, writeLog } = {}) {
+    if (signal?.aborted) {
+      throw makeAbortError(signal);
+    }
+    const bucket = getBucket(key);
+    const token = `${process.pid}-${now()}-${Math.random().toString(36).slice(2, 10)}`;
+    const cleanLabel = String(label || "网页直通任务").trim() || "网页直通任务";
+    const entry = { token, key: bucket.key, label: cleanLabel, startedAt: now() };
+    const { lockPath, cooldownPath } = getLockPaths(bucket.key);
+
+    let waiter = null;
+    let activeClaimed = false;
+    let fileLockHeld = false;
+    let handedOff = false;
+    const waitStartedAt = now();
+    let didWait = false;
+
+    const releaseInProcess = () => {
+      if (!activeClaimed) return;
+      activeClaimed = false;
+      if (bucket.active?.token === token) {
+        bucket.active = null;
+        pumpBucket(bucket);
+      }
+    };
+
+    const removeWaiter = () => {
+      if (!waiter) return;
+      waiter.cancelled = true;
+      const idx = bucket.waiters.indexOf(waiter);
+      if (idx >= 0) bucket.waiters.splice(idx, 1);
+      waiter = null;
+    };
+
+    try {
+      // 1. In-process strict FIFO queue
+      if (!bucket.active && bucket.waiters.length === 0) {
+        bucket.active = entry;
+        activeClaimed = true;
+      } else {
+        didWait = true;
+        let resolveWait;
+        const turnPromise = new Promise((resolve) => {
+          resolveWait = resolve;
+        });
+        waiter = {
+          entry,
+          cancelled: false,
+          resolve: () => {
+            activeClaimed = true;
+            waiter = null;
+            resolveWait();
+          }
+        };
+        bucket.waiters.push(waiter);
+        const pos = bucket.waiters.length;
+        const holderDesc = bucket.active?.label || "前序任务";
+        writeLog?.("web-gemini queue waiting (in-process)", {
+          key: bucket.key,
+          label: cleanLabel,
+          position: pos,
+          holder: holderDesc
+        });
+        yield {
+          kind: "progress",
+          text: `🚦 已有网页直通任务正在运行（${holderDesc}），当前排在第 ${pos} 位自动等待，避免同账号并发触发风控…\n`
+        };
+
+        while (!activeClaimed) {
+          if (signal?.aborted) {
+            throw makeAbortError(signal);
+          }
+          let abortHandler = null;
+          let hbTimer = null;
+          const raceOutcome = await new Promise((resolve, reject) => {
+            const cleanup = () => {
+              if (hbTimer) clearTimeout(hbTimer);
+              if (signal && abortHandler) signal.removeEventListener("abort", abortHandler);
+            };
+            turnPromise.then(() => {
+              cleanup();
+              resolve("acquired");
+            });
+            if (signal) {
+              abortHandler = () => {
+                cleanup();
+                reject(makeAbortError(signal));
+              };
+              if (signal.aborted) {
+                abortHandler();
+                return;
+              }
+              signal.addEventListener("abort", abortHandler, { once: true });
+            }
+            if (heartbeatMs > 0) {
+              hbTimer = setTimeout(() => {
+                cleanup();
+                resolve("heartbeat");
+              }, heartbeatMs);
+            }
+          });
+          if (raceOutcome === "heartbeat" && !activeClaimed) {
+            const curPos = waiter ? Math.max(1, bucket.waiters.indexOf(waiter) + 1) : 1;
+            const curHolder = bucket.active?.label || "前序任务";
+            const waitedSec = Math.max(1, Math.round((now() - waitStartedAt) / 1000));
+            yield {
+              kind: "progress",
+              text: `⏳ 仍在排队等待网页空闲（已等 ${waitedSec} 秒 · 当前第 ${curPos} 位 · 运行中：${curHolder}）…\n`
+            };
+          }
+        }
+      }
+
+      // 2. Cross-process lockfile coordination (DSH + CLI sharing same BrowserOS account)
+      let announcedCrossProc = false;
+      let lastCrossProcHb = now();
+      for (;;) {
+        if (signal?.aborted) {
+          throw makeAbortError(signal);
+        }
+        const res = tryAcquireFileLock(lockPath, entry, writeLog);
+        if (res.acquired) {
+          fileLockHeld = !res.disabled;
+          break;
+        }
+        didWait = true;
+        const holderLabel = res.holder?.label
+          ? `${res.holder.label}${res.holder?.pid ? ` (PID ${res.holder.pid})` : ""}`
+          : (res.holder?.pid ? `PID ${res.holder.pid}` : "其他进程任务");
+        if (!announcedCrossProc) {
+          announcedCrossProc = true;
+          lastCrossProcHb = now();
+          writeLog?.("web-gemini queue waiting (cross-process)", {
+            key: bucket.key,
+            label: cleanLabel,
+            holder: holderLabel
+          });
+          yield {
+            kind: "progress",
+            text: `🚦 检测到本机另一个进程正在使用同一网页账号（${holderLabel}），已自动排队等待，避免并发触发风控…\n`
+          };
+        } else if (heartbeatMs > 0 && now() - lastCrossProcHb >= heartbeatMs) {
+          lastCrossProcHb = now();
+          const waitedSec = Math.max(1, Math.round((now() - waitStartedAt) / 1000));
+          yield {
+            kind: "progress",
+            text: `⏳ 仍在等待另一进程的网页任务完成（已等 ${waitedSec} 秒 · 占用方：${holderLabel}）…\n`
+          };
+        }
+        await sleepWithAbort(Math.max(15, Number(fileLockPollMs) || DEFAULT_FILE_LOCK_POLL_MS), signal);
+      }
+
+      if (didWait) {
+        const waitedSec = Math.max(1, Math.round((now() - waitStartedAt) / 1000));
+        yield {
+          kind: "progress",
+          text: `🟢 前序网页任务已结束，轮到当前任务执行（排队耗时 ${waitedSec} 秒）。\n`
+        };
+      }
+
+      // 3. Gentle inter-task cooldown buffer to reduce rapid tab-opening bursts
+      const extCooldown = readCrossProcessCooldown(cooldownPath);
+      const effectiveUntil = Math.max(bucket.cooldownUntil, extCooldown.until);
+      const prevWasRefusal = extCooldown.until > bucket.cooldownUntil
+        ? extCooldown.isRefusal
+        : bucket.lastWasRefusal;
+      const remainMs = effectiveUntil - now();
+      if (remainMs > 0) {
+        const remainSec = Math.max(1, Math.ceil(remainMs / 1000));
+        writeLog?.("web-gemini queue cooldown buffer", {
+          key: bucket.key,
+          label: cleanLabel,
+          remainMs,
+          prevWasRefusal
+        });
+        yield {
+          kind: "progress",
+          text: prevWasRefusal
+            ? `🫧 上一个网页任务刚遇到短时罐头拒答，温和缓冲 ${remainSec} 秒后自动发送（若仍秒拒建议歇 15～20 分钟再试）…\n`
+            : `🫧 上一个网页任务刚结束，为避免连续开页触发风控，温和缓冲 ${remainSec} 秒后自动发送…\n`
+        };
+        await sleepWithAbort(remainMs, signal);
+      }
+
+      let released = false;
+      const release = (outcome = {}) => {
+        if (released) return;
+        released = true;
+        if (outcome?.touchedBrowser) {
+          const isRefusal = Boolean(outcome?.isRefusal);
+          const gap = Math.max(0, Number(isRefusal ? refusalCooldownMs : cooldownMs) || 0);
+          if (gap > 0) {
+            const until = now() + gap;
+            if (until >= bucket.cooldownUntil) {
+              bucket.cooldownUntil = until;
+              bucket.lastWasRefusal = isRefusal;
+            }
+            writeCrossProcessCooldown(cooldownPath, bucket.cooldownUntil, bucket.lastWasRefusal);
+          }
+        }
+        if (fileLockHeld) {
+          fileLockHeld = false;
+          releaseFileLock(lockPath, token);
+        }
+        releaseInProcess();
+      };
+
+      handedOff = true;
+      return {
+        token,
+        key: bucket.key,
+        waitedMs: didWait ? Math.max(0, now() - waitStartedAt) : 0,
+        release
+      };
+    } finally {
+      if (!handedOff) {
+        removeWaiter();
+        if (fileLockHeld) {
+          fileLockHeld = false;
+          releaseFileLock(lockPath, token);
+        }
+        releaseInProcess();
+      }
+    }
+  }
+
+  const getStatus = (key = DEFAULT_MCP_URL) => {
+    const k = normalizeQueueKey(key);
+    const b = buckets.get(k);
+    if (!b) {
+      return { key: k, busy: false, activeLabel: "", waitingCount: 0, cooldownRemainMs: 0 };
+    }
+    return {
+      key: k,
+      busy: Boolean(b.active),
+      activeLabel: b.active?.label || "",
+      waitingCount: b.waiters.filter((w) => !w.cancelled).length,
+      cooldownRemainMs: Math.max(0, b.cooldownUntil - now())
+    };
+  };
+
+  return { acquire, getStatus };
+}
+
+const defaultWebGeminiQueue = createWebGeminiSerialQueue();
+
+export function getDefaultWebGeminiQueueStatus(mcpUrl = DEFAULT_MCP_URL) {
+  return defaultWebGeminiQueue.getStatus(mcpUrl);
+}
+
 /**
  * End-to-end direct Web Gemini execution generator.
  * Yields:
@@ -2159,13 +2665,14 @@ export async function* executeWebGeminiDirect({
   mcpConfigPath,
   serverUrl,
   clientFactory,
+  serialQueue = defaultWebGeminiQueue,
+  bypassQueue = false,
   signal,
   maxPollRounds = 22,
   extraStreamingRounds = 4,
   pollWindowMs = 42_000,
   writeLog = () => {}
 }) {
-  const startedAt = Date.now();
   const roleId = normalizeWebGeminiRole(state?.role) || "none";
   const roleInfo = getWebGeminiRoleInfo(roleId);
   const modelName = state?.modelInfo?.name || state?.model || "4 Neon";
@@ -2307,256 +2814,302 @@ export async function* executeWebGeminiDirect({
   }
   const finalPrompt = finalPromptParts.join("\n").trim();
 
-  // Step 2: Connect BrowserOS neo MCP
+  // Step 2: Acquire per-account serial queue slot & connect BrowserOS neo MCP
   const mcpUrl = serverUrl || resolveBrowserOsMcpUrl(mcpConfigPath);
-  const client = typeof clientFactory === "function"
-    ? clientFactory({ serverUrl: mcpUrl })
-    : new BrowserOsMcpClient({ serverUrl: mcpUrl });
+  const projectLabel = path.basename(cwd || "") || "自由对话";
+  const taskLabel = `${projectLabel} · ${targetDesc}`;
 
-  yield { kind: "progress", text: `🔌 正在连接本机专属浏览器（BrowserOS neo · ${mcpUrl}）…\n` };
+  let queueSlot = null;
+  let slotGen = null;
+  const queueOutcome = { touchedBrowser: false, isRefusal: false };
+
   try {
-    await client.initialize({ signal });
-    try {
-      await client.callTool(
-        "name_session",
-        { name: "web-gemini", category: "research", summary: "DSH direct Web Gemini free pool execution" },
-        { signal, timeoutMs: 8_000 }
-      );
-    } catch {
-      // Optional session naming
+    if (!bypassQueue && serialQueue && typeof serialQueue.acquire === "function") {
+      slotGen = serialQueue.acquire({
+        key: mcpUrl,
+        label: taskLabel,
+        signal,
+        writeLog
+      });
+      for (;;) {
+        const step = await slotGen.next();
+        if (step.done) {
+          queueSlot = step.value;
+          slotGen = null;
+          break;
+        }
+        if (step.value) {
+          yield step.value;
+        }
+      }
     }
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    writeLog("web-gemini MCP connect failed", msg);
-    yield {
-      kind: "blocked",
-      reason: `无法连接本机专属浏览器 BrowserOS neo（${mcpUrl}）：${msg}。\n\n请先确认电脑上的 **BrowserOS neo** 已打开并处于在线状态，然后重试；本次未消耗任何反重力额度。`,
-      pageId: null,
-      url: ""
-    };
-    return;
-  }
 
-  // Step 3: Open Gemini in background, configure model/thinking/search/temp-chat, upload files & submit
-  yield {
-    kind: "progress",
-    text: `🧭 正在后台打开 ${resolvedContinueUrl ? "原网页对话续聊" : "gemini.google.com"}（${effectiveKeepHistory ? "保留网页记录" : "无痕临时对话"}），配置 ${targetDesc}${uploadFiles.length > 0 ? ` 并静默上传 ${uploadFiles.length} 份附件` : ""}…\n`
-  };
+    const execStartedAt = Date.now();
+    const client = typeof clientFactory === "function"
+      ? clientFactory({ serverUrl: mcpUrl })
+      : new BrowserOsMcpClient({ serverUrl: mcpUrl });
 
-  let setupRes;
-  try {
-    setupRes = await client.runScript(
-      buildSetupAndSendRunCode({
-        model: state?.model || "neon",
-        thinking: state?.thinking || "medium",
-        webSearch: Boolean(state?.webSearch),
-        keepHistory: effectiveKeepHistory,
-        continueUrl: resolvedContinueUrl,
-        uploadFiles,
-        promptText: finalPrompt
-      }),
-      { timeout: 55_000, maxChars: 60_000, signal }
-    );
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    writeLog("web-gemini setup run failed", msg);
-    yield {
-      kind: "blocked",
-      reason: `后台操作网页双子星失败：${msg}。本次未消耗反重力额度，可检查 BrowserOS neo 后重试。`,
-      pageId: null,
-      url: ""
-    };
-    return;
-  }
-
-  if (!setupRes?.ok || setupRes?.blocked) {
-    writeLog("web-gemini setup blocked", setupRes);
-    yield {
-      kind: "blocked",
-      reason: setupRes?.reason || "网页双子星未能提交请求，已保留后台标签页供排查。",
-      pageId: setupRes?.pageId ?? null,
-      url: setupRes?.url || "",
-      canFallbackNewChat: Boolean(setupRes?.canFallbackNewChat)
-    };
-    return;
-  }
-
-  const pageId = setupRes.pageId;
-  const actualLabel = parseActualModelLabel(setupRes.actualPickerLine, modelName, thinkingLabel);
-  writeLog("web-gemini submitted", {
-    pageId,
-    role: roleId,
-    continueUrl: resolvedContinueUrl || "(new)",
-    actualLabel,
-    uploaded: setupRes.uploadedNames,
-    notes: setupRes.notes
-  });
-
-  yield {
-    kind: "progress",
-    text: `🚀 已成功提交给网页双子星（实测生效：**${actualLabel}**${roleId !== "none" ? ` · 角色：${roleInfo.label}` : ""}${setupRes.uploadedNames?.length ? ` · 已挂载附件：${setupRes.uploadedNames.join("、")}` : ""}），正在等待网页端思考与输出…\n`
-  };
-
-  // Step 4: Poll in bounded chunks until generation completes
-  let finalBody = "";
-  let finalUrl = "";
-  let done = false;
-
-  let totalRounds = maxPollRounds;
-  let extendedStreaming = false;
-  try {
-    for (let round = 1; round <= totalRounds; round++) {
-      if (signal?.aborted) {
-        throw signal.reason ?? new Error("aborted");
+    yield { kind: "progress", text: `🔌 正在连接本机专属浏览器（BrowserOS neo · ${mcpUrl}）…\n` };
+    try {
+      await client.initialize({ signal });
+      try {
+        await client.callTool(
+          "name_session",
+          { name: "web-gemini", category: "research", summary: "DSH direct Web Gemini free pool execution" },
+          { signal, timeoutMs: 8_000 }
+        );
+      } catch {
+        // Optional session naming
       }
-      const pollRes = await client.runScript(
-        buildPollAndExtractRunCode({
-          pageId,
-          baselineCount: setupRes.baselineCount ?? 0,
-          maxWaitMs: pollWindowMs
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      writeLog("web-gemini MCP connect failed", msg);
+      yield {
+        kind: "blocked",
+        reason: `无法连接本机专属浏览器 BrowserOS neo（${mcpUrl}）：${msg}。\n\n请先确认电脑上的 **BrowserOS neo** 已打开并处于在线状态，然后重试；本次未消耗任何反重力额度。`,
+        pageId: null,
+        url: ""
+      };
+      return;
+    }
+
+    // Step 3: Open Gemini in background, configure model/thinking/search/temp-chat, upload files & submit
+    yield {
+      kind: "progress",
+      text: `🧭 正在后台打开 ${resolvedContinueUrl ? "原网页对话续聊" : "gemini.google.com"}（${effectiveKeepHistory ? "保留网页记录" : "无痕临时对话"}），配置 ${targetDesc}${uploadFiles.length > 0 ? ` 并静默上传 ${uploadFiles.length} 份附件` : ""}…\n`
+    };
+
+    queueOutcome.touchedBrowser = true;
+    let setupRes;
+    try {
+      setupRes = await client.runScript(
+        buildSetupAndSendRunCode({
+          model: state?.model || "neon",
+          thinking: state?.thinking || "medium",
+          webSearch: Boolean(state?.webSearch),
+          keepHistory: effectiveKeepHistory,
+          continueUrl: resolvedContinueUrl,
+          uploadFiles,
+          promptText: finalPrompt
         }),
-        { timeout: Math.min(58_000, pollWindowMs + 14_000), maxChars: 145_000, signal }
+        { timeout: 55_000, maxChars: 60_000, signal }
       );
-      if (pollRes?.blocked) {
-        yield {
-          kind: "blocked",
-          reason: pollRes.reason || "网页端需要人工确认，已保留后台标签页。",
-          pageId,
-          url: pollRes.url || ""
-        };
-        return;
-      }
-      if (pollRes?.done && pollRes.text) {
-        finalBody = cleanExtractedGeminiBody(pollRes.text, setupRes.uploadedNames);
-        finalUrl = pollRes.url || "";
-        done = true;
-        break;
-      }
-      if (pollRes?.stalledEmpty) {
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      writeLog("web-gemini setup run failed", msg);
+      yield {
+        kind: "blocked",
+        reason: `后台操作网页双子星失败：${msg}。本次未消耗反重力额度，可检查 BrowserOS neo 后重试。`,
+        pageId: null,
+        url: ""
+      };
+      return;
+    }
+
+    if (!setupRes?.ok || setupRes?.blocked) {
+      writeLog("web-gemini setup blocked", setupRes);
+      yield {
+        kind: "blocked",
+        reason: setupRes?.reason || "网页双子星未能提交请求，已保留后台标签页供排查。",
+        pageId: setupRes?.pageId ?? null,
+        url: setupRes?.url || "",
+        canFallbackNewChat: Boolean(setupRes?.canFallbackNewChat)
+      };
+      return;
+    }
+
+    const pageId = setupRes.pageId;
+    const actualLabel = parseActualModelLabel(setupRes.actualPickerLine, modelName, thinkingLabel);
+    writeLog("web-gemini submitted", {
+      pageId,
+      role: roleId,
+      continueUrl: resolvedContinueUrl || "(new)",
+      actualLabel,
+      uploaded: setupRes.uploadedNames,
+      notes: setupRes.notes
+    });
+
+    yield {
+      kind: "progress",
+      text: `🚀 已成功提交给网页双子星（实测生效：**${actualLabel}**${roleId !== "none" ? ` · 角色：${roleInfo.label}` : ""}${setupRes.uploadedNames?.length ? ` · 已挂载附件：${setupRes.uploadedNames.join("、")}` : ""}），正在等待网页端思考与输出…\n`
+    };
+
+    // Step 4: Poll in bounded chunks until generation completes
+    let finalBody = "";
+    let finalUrl = "";
+    let done = false;
+
+    let totalRounds = maxPollRounds;
+    let extendedStreaming = false;
+    try {
+      for (let round = 1; round <= totalRounds; round++) {
+        if (signal?.aborted) {
+          throw signal.reason ?? new Error("aborted");
+        }
+        const pollRes = await client.runScript(
+          buildPollAndExtractRunCode({
+            pageId,
+            baselineCount: setupRes.baselineCount ?? 0,
+            maxWaitMs: pollWindowMs
+          }),
+          { timeout: Math.min(58_000, pollWindowMs + 14_000), maxChars: 145_000, signal }
+        );
+        if (pollRes?.blocked) {
+          yield {
+            kind: "blocked",
+            reason: pollRes.reason || "网页端需要人工确认，已保留后台标签页。",
+            pageId,
+            url: pollRes.url || ""
+          };
+          return;
+        }
+        if (pollRes?.done && pollRes.text) {
+          finalBody = cleanExtractedGeminiBody(pollRes.text, setupRes.uploadedNames);
+          finalUrl = pollRes.url || "";
+          done = true;
+          break;
+        }
+        if (pollRes?.stalledEmpty) {
+          yield {
+            kind: "progress",
+            text: `🔎 检测到网页端停止按钮已消失且正文为空（${pollRes.stuckSearching ? "停留在「正在搜索网络」" : "可能发生静默断流"}），正在刷新核验一次…\n`
+          };
+          let reloadCheck = null;
+          try {
+            reloadCheck = await client.runScript(buildReloadAndCheckRunCode(pageId), { timeout: 20_000, signal });
+          } catch {}
+          if (reloadCheck?.ok && (reloadCheck.textLen > 0 || reloadCheck.hasStop)) {
+            yield { kind: "progress", text: `✅ 刷新后恢复检测到输出，继续抓取完整正文…\n` };
+            continue;
+          }
+          const failReason = pollRes.stuckSearching
+            ? "Google 网页端在「正在搜索网络」阶段发生静默断流（刷新后无输出，历史记录可能显示审核失败）。建议**关闭「联网搜索」开关**后重试，审核本地大项目时通常无需联网。"
+            : "Google 网页端本次请求发生静默中断（停止按钮已消失且刷新后无正文），已立即止损避免白等。建议重试或关闭「联网搜索」后再发。";
+          yield {
+            kind: "blocked",
+            reason: failReason,
+            pageId,
+            url: reloadCheck?.url || pollRes.url || "",
+            resultFile: packResult?.resultFile || ""
+          };
+          return;
+        }
+        if (round === totalRounds && !extendedStreaming && Number(pollRes?.partialLen || 0) > 0 && extraStreamingRounds > 0) {
+          totalRounds += extraStreamingRounds;
+          extendedStreaming = true;
+        }
+        const elapsedSec = Math.round((Date.now() - execStartedAt) / 1000);
+        const statusDetail = pollRes?.partialLen > 0
+          ? `已生成约 ${pollRes.partialLen} 字`
+          : (pollRes?.thinkingActive ? "深度思考推演中" : "正在生成中");
         yield {
           kind: "progress",
-          text: `🔎 检测到网页端停止按钮已消失且正文为空（${pollRes.stuckSearching ? "停留在「正在搜索网络」" : "可能发生静默断流"}），正在刷新核验一次…\n`
+          text: `⏳ 网页版 ${actualLabel} 仍在运行（第 ${round}/${totalRounds} 轮 · 已用时 ${elapsedSec} 秒 · ${statusDetail}）…\n`
         };
-        let reloadCheck = null;
-        try {
-          reloadCheck = await client.runScript(buildReloadAndCheckRunCode(pageId), { timeout: 20_000, signal });
-        } catch {}
-        if (reloadCheck?.ok && (reloadCheck.textLen > 0 || reloadCheck.hasStop)) {
-          yield { kind: "progress", text: `✅ 刷新后恢复检测到输出，继续抓取完整正文…\n` };
-          continue;
+      }
+    } catch (err) {
+      if (signal?.aborted) {
+        if (!effectiveKeepHistory && pageId != null) {
+          try {
+            await client.runScript(buildClosePageRunCode(pageId), { timeout: 8_000 });
+          } catch {}
         }
-        const failReason = pollRes.stuckSearching
-          ? "Google 网页端在「正在搜索网络」阶段发生静默断流（刷新后无输出，历史记录可能显示审核失败）。建议**关闭「联网搜索」开关**后重试，审核本地大项目时通常无需联网。"
-          : "Google 网页端本次请求发生静默中断（停止按钮已消失且刷新后无正文），已立即止损避免白等。建议重试或关闭「联网搜索」后再发。";
-        yield {
-          kind: "blocked",
-          reason: failReason,
-          pageId,
-          url: reloadCheck?.url || pollRes.url || "",
-          resultFile: packResult?.resultFile || ""
-        };
-        return;
+        throw err;
       }
-      if (round === totalRounds && !extendedStreaming && Number(pollRes?.partialLen || 0) > 0 && extraStreamingRounds > 0) {
-        totalRounds += extraStreamingRounds;
-        extendedStreaming = true;
-      }
-      const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
-      const statusDetail = pollRes?.partialLen > 0
-        ? `已生成约 ${pollRes.partialLen} 字`
-        : (pollRes?.thinkingActive ? "深度思考推演中" : "正在生成中");
+      const msg = err instanceof Error ? err.message : String(err);
+      writeLog("web-gemini poll error", msg);
       yield {
-        kind: "progress",
-        text: `⏳ 网页版 ${actualLabel} 仍在运行（第 ${round}/${totalRounds} 轮 · 已用时 ${elapsedSec} 秒 · ${statusDetail}）…\n`
+        kind: "blocked",
+        reason: `等待网页双子星回答时发生异常：${msg}。已保留后台标签页（pageId=${pageId}），你可以直接在 BrowserOS neo 中查看已生成内容。`,
+        pageId,
+        url: ""
       };
+      return;
     }
-  } catch (err) {
-    if (signal?.aborted) {
-      if (!effectiveKeepHistory && pageId != null) {
-        try {
-          await client.runScript(buildClosePageRunCode(pageId), { timeout: 8_000 });
-        } catch {}
+
+    if (!done || !finalBody) {
+      yield {
+        kind: "blocked",
+        reason: `网页版 ${actualLabel} 思考时间超过预期（已守候 ${Math.round((Date.now() - execStartedAt) / 1000)} 秒仍未完全结束）。已为你保留 BrowserOS neo 后台标签页（pageId=${pageId}），稍后直接发送 \`/web fetch ${pageId}\` 即可一键把写完的正文拉回当前对话并归档。`,
+        pageId,
+        url: finalUrl,
+        resultFile: packResult?.resultFile || ""
+      };
+      return;
+    }
+
+    // Step 5: Close temporary tab cleanly when effectiveKeepHistory is false
+    if (!effectiveKeepHistory && pageId != null) {
+      try {
+        await client.runScript(buildClosePageRunCode(pageId), { timeout: 10_000, signal });
+      } catch {
+        // Non-fatal
       }
-      throw err;
     }
-    const msg = err instanceof Error ? err.message : String(err);
-    writeLog("web-gemini poll error", msg);
-    yield {
-      kind: "blocked",
-      reason: `等待网页双子星回答时发生异常：${msg}。已保留后台标签页（pageId=${pageId}），你可以直接在 BrowserOS neo 中查看已生成内容。`,
-      pageId,
-      url: ""
-    };
-    return;
-  }
 
-  if (!done || !finalBody) {
-    yield {
-      kind: "blocked",
-      reason: `网页版 ${actualLabel} 思考时间超过预期（已守候 ${Math.round((Date.now() - startedAt) / 1000)} 秒仍未完全结束）。已为你保留 BrowserOS neo 后台标签页（pageId=${pageId}），稍后直接发送 \`/web fetch ${pageId}\` 即可一键把写完的正文拉回当前对话并归档。`,
-      pageId,
-      url: finalUrl,
-      resultFile: packResult?.resultFile || ""
-    };
-    return;
-  }
+    const elapsedSec = Math.max(1, Math.round((Date.now() - execStartedAt) / 1000));
+    const isRefusal = isGenericWebGeminiRefusal(finalBody);
+    queueOutcome.isRefusal = isRefusal;
+    const verdict = !isRefusal && (roleId === "review" || /\bVERDICT\s*[:：]/i.test(finalBody))
+      ? extractReviewVerdict(finalBody)
+      : "UNKNOWN";
+    const savedUrl = effectiveKeepHistory ? (finalUrl || resolvedContinueUrl) : "";
+    const resultFile = archiveWebGeminiResult({
+      resultFile: packResult?.resultFile || "",
+      bundleFile: packResult?.bundlePath || "",
+      cwd,
+      title: path.basename(cwd || "") || promptText.slice(0, 16),
+      promptText,
+      body: finalBody,
+      role: roleId,
+      verdict,
+      sessionId,
+      actualModel: actualLabel,
+      actualThinking: thinkingLabel,
+      webSearch: Boolean(state?.webSearch),
+      keepHistory: effectiveKeepHistory,
+      url: savedUrl,
+      elapsedSec,
+      packStats: packResult?.stats || null
+    });
+    const latestUpdated = Boolean(resultFile && !isRefusal);
+    const latestIndexFile = latestUpdated ? resolveLatestIndexPath(cwd) : "";
 
-  // Step 5: Close temporary tab cleanly when effectiveKeepHistory is false
-  if (!effectiveKeepHistory && pageId != null) {
-    try {
-      await client.runScript(buildClosePageRunCode(pageId), { timeout: 10_000, signal });
-    } catch {
-      // Non-fatal
+    yield {
+      kind: "progress",
+      text: isRefusal
+        ? `⚠️ 网页版 ${actualLabel} 返回了疑似短时罐头拒答（耗时 ${elapsedSec} 秒），已跳过覆盖最新方案索引。\n`
+        : `✅ 网页版 ${actualLabel} 已完成输出（共 ${finalBody.length} 字 · 耗时 ${elapsedSec} 秒${verdict !== "UNKNOWN" ? ` · 判定 ${verdict}` : ""}）${resultFile ? "，已自动归档至本地" : ""}。\n`
+    };
+
+    yield {
+      kind: "done",
+      body: finalBody,
+      role: roleId,
+      verdict,
+      isRefusal,
+      latestUpdated,
+      actualLabel,
+      url: savedUrl,
+      resultFile,
+      bundleFile: packResult?.bundlePath || "",
+      latestIndexFile,
+      elapsedSec,
+      waitedSec: queueSlot?.waitedMs ? Math.round(queueSlot.waitedMs / 1000) : 0,
+      packStats: packResult?.stats || null
+    };
+  } finally {
+    if (slotGen) {
+      try {
+        await slotGen.return();
+      } catch {
+        // Ignore generator return errors
+      }
+      slotGen = null;
+    }
+    if (queueSlot) {
+      queueSlot.release(queueOutcome);
+      queueSlot = null;
     }
   }
-
-  const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
-  const isRefusal = isGenericWebGeminiRefusal(finalBody);
-  const verdict = !isRefusal && (roleId === "review" || /\bVERDICT\s*[:：]/i.test(finalBody))
-    ? extractReviewVerdict(finalBody)
-    : "UNKNOWN";
-  const savedUrl = effectiveKeepHistory ? (finalUrl || resolvedContinueUrl) : "";
-  const resultFile = archiveWebGeminiResult({
-    resultFile: packResult?.resultFile || "",
-    bundleFile: packResult?.bundlePath || "",
-    cwd,
-    title: path.basename(cwd || "") || promptText.slice(0, 16),
-    promptText,
-    body: finalBody,
-    role: roleId,
-    verdict,
-    sessionId,
-    actualModel: actualLabel,
-    actualThinking: thinkingLabel,
-    webSearch: Boolean(state?.webSearch),
-    keepHistory: effectiveKeepHistory,
-    url: savedUrl,
-    elapsedSec,
-    packStats: packResult?.stats || null
-  });
-  const latestUpdated = Boolean(resultFile && !isRefusal);
-  const latestIndexFile = latestUpdated ? resolveLatestIndexPath(cwd) : "";
-
-  yield {
-    kind: "progress",
-    text: isRefusal
-      ? `⚠️ 网页版 ${actualLabel} 返回了疑似短时罐头拒答（耗时 ${elapsedSec} 秒），已跳过覆盖最新方案索引。\n`
-      : `✅ 网页版 ${actualLabel} 已完成输出（共 ${finalBody.length} 字 · 耗时 ${elapsedSec} 秒${verdict !== "UNKNOWN" ? ` · 判定 ${verdict}` : ""}）${resultFile ? "，已自动归档至本地" : ""}。\n`
-  };
-
-  yield {
-    kind: "done",
-    body: finalBody,
-    role: roleId,
-    verdict,
-    isRefusal,
-    latestUpdated,
-    actualLabel,
-    url: savedUrl,
-    resultFile,
-    bundleFile: packResult?.bundlePath || "",
-    latestIndexFile,
-    elapsedSec,
-    packStats: packResult?.stats || null
-  };
 }
