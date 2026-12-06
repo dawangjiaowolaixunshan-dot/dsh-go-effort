@@ -182,12 +182,6 @@ export function wrapPromptWithRole(promptText, role = "none", options = {}) {
   const hasAttachedMaterials = Boolean(options?.hasAttachedMaterials);
 
   if (roleId === "none") {
-    if (
-      hasAttachedMaterials &&
-      /(帮我|请)?(修改|改一下|修复|重构|实现|补上|重写|fix|refactor|implement)/i.test(raw)
-    ) {
-      return `${raw}\n\n（补充说明：你只需直接给出可执行的文字方案或修改建议，由本地工程师负责代码落地。）`;
-    }
     return raw;
   }
 
@@ -267,6 +261,25 @@ export function extractReviewVerdict(bodyText) {
   }
 
   return "UNKNOWN";
+}
+
+/**
+ * Detect short, boilerplate refusal responses returned by Gemini Web during
+ * transient backend glitches or silent anti-automation throttling.
+ */
+export function isGenericWebGeminiRefusal(bodyText) {
+  const s = String(bodyText ?? "").replace(/\r\n/g, "\n").trim();
+  if (!s || s.length > 160) return false;
+  const compact = s.replace(/\s+/g, " ");
+  if (compact.split("\n").length > 3) return false;
+  return (
+    /^我只是一个语言模型[，,。.!！\s]*(理解不了|无法|没法|不能|暂时无法|帮不上)/.test(compact) ||
+    /^我只会生成文本[，,。.!！\s]*(你提出的|这|该问题)?.*(超出|无法|没法|不能|帮不上)/.test(compact) ||
+    /^我是一个文本\s*AI[，,。.!！\s]*(这|该问题)?.*(超出|无法|没法|不能|帮不上)/.test(compact) ||
+    /^作为(一个)?(大型)?语言模型[，,。.!！\s]*我(暂时)?(无法|不能|没法|帮不上|无法协助|无法处理)/.test(compact) ||
+    /^(I'm|I am)\s+(just\s+)?a\s+(text-based\s+)?(AI|language model)\b.*(can't|cannot|unable|don't have the ability|beyond my)/i.test(compact) ||
+    /^(Sorry[,\s]+)?I\s+(can't|cannot)\s+help\s+with\s+that[.!]?$/i.test(compact)
+  );
 }
 
 export function formatMarkdownCodeFence(content, lang = "") {
@@ -1176,12 +1189,14 @@ export function archiveWebGeminiResult({
       fs.mkdirSync(path.dirname(targetPath), { recursive: true });
     }
     const normRole = normalizeWebGeminiRole(role) || "none";
-    const resolvedVerdict = verdict || (normRole === "review" ? extractReviewVerdict(body) : "UNKNOWN");
+    const isRefusal = isGenericWebGeminiRefusal(body);
+    const resolvedVerdict = isRefusal ? "UNKNOWN" : (verdict || (normRole === "review" ? extractReviewVerdict(body) : "UNKNOWN"));
     const roleInfo = getWebGeminiRoleInfo(normRole);
     const meta = [
       `# Gemini 网页免费池直通成品`,
       "",
-      `- 工作流角色：${roleInfo.name}（${normRole}）`,
+      ...(normRole !== "none" ? [`- 工作流角色：${roleInfo.name}（${normRole}）`] : []),
+      ...(isRefusal ? [`- 异常标记：疑似谷歌网页版短时罐头拒答（已保留此文件，未覆盖 LATEST.json）`] : []),
       ...(resolvedVerdict && resolvedVerdict !== "UNKNOWN" ? [`- 审稿判定：VERDICT: ${resolvedVerdict}`] : []),
       `- 实际网页模型：${actualModel || "未知"}`,
       ...(actualThinking ? [`- 思考强度：${actualThinking}`] : []),
@@ -1198,21 +1213,23 @@ export function archiveWebGeminiResult({
       ""
     ];
     fs.writeFileSync(targetPath, meta.join("\n"), "utf8");
-    try {
-      updateLatestIndex(cwd, {
-        role: normRole,
-        title: title || sanitizeSlug(promptText),
-        resultFile: targetPath,
-        bundleFile,
-        url,
-        actualLabel: actualModel || "",
-        verdict: resolvedVerdict,
-        charCount: String(body || "").length,
-        preview: body,
-        sessionId
-      });
-    } catch {
-      // Non-fatal if index update fails
+    if (!isRefusal) {
+      try {
+        updateLatestIndex(cwd, {
+          role: normRole,
+          title: title || sanitizeSlug(promptText),
+          resultFile: targetPath,
+          bundleFile,
+          url,
+          actualLabel: actualModel || "",
+          verdict: resolvedVerdict,
+          charCount: String(body || "").length,
+          preview: body,
+          sessionId
+        });
+      } catch {
+        // Non-fatal if index update fails
+      }
     }
     return targetPath;
   } catch {
@@ -2494,7 +2511,8 @@ export async function* executeWebGeminiDirect({
   }
 
   const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
-  const verdict = roleId === "review" || /\bVERDICT\s*[:：]/i.test(finalBody)
+  const isRefusal = isGenericWebGeminiRefusal(finalBody);
+  const verdict = !isRefusal && (roleId === "review" || /\bVERDICT\s*[:：]/i.test(finalBody))
     ? extractReviewVerdict(finalBody)
     : "UNKNOWN";
   const savedUrl = effectiveKeepHistory ? (finalUrl || resolvedContinueUrl) : "";
@@ -2516,11 +2534,14 @@ export async function* executeWebGeminiDirect({
     elapsedSec,
     packStats: packResult?.stats || null
   });
-  const latestIndexFile = resultFile ? resolveLatestIndexPath(cwd) : "";
+  const latestUpdated = Boolean(resultFile && !isRefusal);
+  const latestIndexFile = latestUpdated ? resolveLatestIndexPath(cwd) : "";
 
   yield {
     kind: "progress",
-    text: `✅ 网页版 ${actualLabel} 已完成输出（共 ${finalBody.length} 字 · 耗时 ${elapsedSec} 秒${verdict !== "UNKNOWN" ? ` · 判定 ${verdict}` : ""}）${resultFile ? "，已自动归档至本地" : ""}。\n`
+    text: isRefusal
+      ? `⚠️ 网页版 ${actualLabel} 返回了疑似短时罐头拒答（耗时 ${elapsedSec} 秒），已跳过覆盖最新方案索引。\n`
+      : `✅ 网页版 ${actualLabel} 已完成输出（共 ${finalBody.length} 字 · 耗时 ${elapsedSec} 秒${verdict !== "UNKNOWN" ? ` · 判定 ${verdict}` : ""}）${resultFile ? "，已自动归档至本地" : ""}。\n`
   };
 
   yield {
@@ -2528,6 +2549,8 @@ export async function* executeWebGeminiDirect({
     body: finalBody,
     role: roleId,
     verdict,
+    isRefusal,
+    latestUpdated,
     actualLabel,
     url: savedUrl,
     resultFile,

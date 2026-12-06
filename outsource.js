@@ -8,13 +8,14 @@ import {
   normalizeWebGeminiRole,
   getWebGeminiRoleInfo,
   isValidGeminiAppUrl,
+  isGenericWebGeminiRefusal,
   readLatestIndex,
   redactSecrets,
   executeWebGeminiDirect,
   fetchWebGeminiPage
 } from "./web-gemini-runner.js";
 
-export { WEB_GEMINI_ROLES, normalizeWebGeminiRole, getWebGeminiRoleInfo };
+export { WEB_GEMINI_ROLES, normalizeWebGeminiRole, getWebGeminiRoleInfo, isGenericWebGeminiRefusal };
 
 export const OUTSOURCE_API_PATH = "/api/dsh-go-effort/outsource";
 export const OUTSOURCE_PENDING_SESSION = "__pending__";
@@ -435,17 +436,30 @@ export function createOutsourceStore(options = {}) {
   };
 }
 
-function extractMessageText(message) {
+export function extractMessageText(message) {
   if (!message) return "";
   if (typeof message.content === "string") return message.content.trim();
   if (Array.isArray(message.content)) {
     return message.content
-      .filter((b) => b && (b.type === "text" || typeof b.text === "string"))
+      .filter((b) => {
+        if (!b || typeof b !== "object") return false;
+        const t = typeof b.type === "string" ? b.type.toLowerCase() : "";
+        if (t && t !== "text" && t !== "output_text" && t !== "input_text") {
+          return false;
+        }
+        return typeof b.text === "string" && b.text.length > 0;
+      })
       .map((b) => String(b.text || ""))
       .join("\n")
       .trim();
   }
   return "";
+}
+
+function stripInternalWebGeminiFooter(text) {
+  const s = String(text || "").replace(/\r\n/g, "\n");
+  const idx = s.search(/\n---\n>\s*(?:🌐|⚠️)/);
+  return (idx >= 0 ? s.slice(0, idx) : s).trim();
 }
 
 function extractImagePathsFromMessage(message, ctx) {
@@ -488,7 +502,7 @@ function findLastRealUserMessage(messages) {
   return null;
 }
 
-function buildCompactHistoryContext(messages, currentUserMsgId, maxChars = 3200) {
+export function buildCompactHistoryContext(messages, currentUserMsgId, maxChars = 3200) {
   if (!Array.isArray(messages) || messages.length === 0) return "";
   const pairs = [];
   for (const m of messages) {
@@ -498,8 +512,10 @@ function buildCompactHistoryContext(messages, currentUserMsgId, maxChars = 3200)
       const t = extractMessageText(m);
       if (t) pairs.push(`用户：${t.slice(0, 600)}`);
     } else if (m.role === "assistant") {
-      const t = extractMessageText(m);
-      if (t) pairs.push(`助手：${t.slice(0, 900)}`);
+      const t = stripInternalWebGeminiFooter(extractMessageText(m));
+      if (t && !isGenericWebGeminiRefusal(t)) {
+        pairs.push(`助手：${t.slice(0, 900)}`);
+      }
     }
   }
   if (pairs.length === 0) return "";
@@ -738,22 +754,6 @@ export function installOutsourcePreStepHook(ctx, store, writeLog = () => {}, dir
 
     const consumed = store.consumeForTurn(sessionId);
     if (!consumed) {
-      const pendingArtifact = store.consumePendingDeliveryNote?.(sessionId);
-      if (pendingArtifact) {
-        const note = buildHandoverNoteText(pendingArtifact);
-        const updatedMessages = injectHandoverNoteToMessages(incoming, note);
-        writeLog("web-gemini handover note injected for AGY turn", {
-          sessionId: sessionId || "(pending)",
-          role: pendingArtifact.role,
-          verdict: pendingArtifact.verdict,
-          resultFile: pendingArtifact.resultFile
-        });
-        return {
-          ...decision,
-          kind: decision.kind || "accept",
-          messages: updatedMessages
-        };
-      }
       return decision;
     }
 
@@ -866,46 +866,44 @@ export async function* streamDirectWebGeminiTurn(ticket, llmOptions, deps = {}) 
       } else if (ev.kind === "done") {
         completedOk = true;
         const roleId = normalizeWebGeminiRole(ev.role || ticket.consumed?.role) || "none";
-        const roleInfo = getWebGeminiRoleInfo(roleId);
         const verdict = ev.verdict || "UNKNOWN";
-        deps.store?.setLastArtifact?.(ticket.sessionId, {
-          role: roleId,
-          resultFile: ev.resultFile || "",
-          bundleFile: ev.bundleFile || "",
-          actualLabel: ev.actualLabel || "",
-          verdict,
-          charCount: String(ev.body || "").length,
-          url: ev.url || "",
-          cwd: ticket.cwd || ""
-        });
+        const isRefusal = Boolean(ev.isRefusal) || isGenericWebGeminiRefusal(ev.body);
+        if (!isRefusal) {
+          deps.store?.setLastArtifact?.(ticket.sessionId, {
+            role: roleId,
+            resultFile: ev.resultFile || "",
+            bundleFile: ev.bundleFile || "",
+            actualLabel: ev.actualLabel || "",
+            verdict,
+            charCount: String(ev.body || "").length,
+            url: ev.url || "",
+            cwd: ticket.cwd || ""
+          });
+        }
         const footerParts = [
-          `🌐 以上由 **Gemini 网页免费池（${ev.actualLabel}）** 后台直通完成`,
-          ...(roleId !== "none" ? [`角色：${roleInfo.label}`] : []),
-          ...(verdict && verdict !== "UNKNOWN" ? [`判定：**VERDICT: ${verdict}**`] : []),
+          `🌐 由 **Gemini 网页免费池（${ev.actualLabel}）** 完成`,
+          ...(verdict && verdict !== "UNKNOWN" ? [`判定：**${verdict}**`] : []),
           `耗时 ${ev.elapsedSec} 秒`,
           `反重力额度消耗：**0**`
         ];
         if (ev.packStats && ev.packStats.includedCount > 0) {
-          footerParts.push(`随附脱敏项目文件 ${ev.packStats.includedCount} 个`);
+          footerParts.push(`随附脱敏文件 ${ev.packStats.includedCount} 个`);
         }
         const extraLines = [];
-        if (ev.resultFile) {
+        if (isRefusal) {
+          extraLines.push(
+            `> ⚠️ **温馨提示**：这是谷歌网页版 Gemini 常见的短时服务端波动或静默风控罐头语（并非你的问题不能做）。建议稍等几分钟重试，或打开下方网页记录点「重新生成」；本次**未消耗反重力额度**，也**未覆盖**之前存好的最新方案。`
+          );
+          if (ev.resultFile) {
+            const base = path.basename(ev.resultFile);
+            extraLines.push(`> 本次留痕：[${base}](<file://${ev.resultFile}>)（未写入 \`LATEST.json\`）`);
+          }
+        } else if (ev.resultFile) {
           const base = path.basename(ev.resultFile);
-          extraLines.push(`> 成品归档：[${base}](<file://${ev.resultFile}>)（\`LATEST.json\` 已同步更新）`);
+          extraLines.push(`> 已自动存盘：[${base}](<file://${ev.resultFile}>)（新开线程直接说“按刚才网页聊的做”即可接续）`);
         }
         if (ev.url) {
           extraLines.push(`> 网页记录：${ev.url}`);
-        }
-        if (roleId === "plan") {
-          extraLines.push(`> 下一步：切回反重力池（\`/web off\`）即可按此方案继续本地实施。`);
-        } else if (roleId === "review") {
-          extraLines.push(
-            verdict === "BLOCK"
-              ? `> 下一步：切回反重力修复以上缺陷后，可用 \`/web review\` 复核。`
-              : `> 下一步：复核已完成，可切回反重力收尾或进入下一阶段。`
-          );
-        } else if (roleId === "research") {
-          extraLines.push(`> 下一步：可开启「续聊原网页」继续深挖，或切回反重力落地。`);
         }
         finalOutput = [
           ev.body,

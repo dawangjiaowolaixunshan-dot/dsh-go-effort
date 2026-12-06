@@ -25,20 +25,6 @@ window.__ModuleLoader__.load({
       { id: "high", label: "高" },
     ];
 
-    const FALLBACK_ROLES = [
-      { id: "research", label: "调研", desc: "联网查证" },
-      { id: "plan", label: "规划", desc: "方案设计" },
-      { id: "review", label: "复核", desc: "挑刺审稿" },
-      { id: "none", label: "自由", desc: "原样直聊" },
-    ];
-
-    const WORKFLOW_PRESETS = {
-      research: { enabled: true, role: "research", model: "neon", thinking: "medium", webSearch: true, attachProject: false, onceOnly: true },
-      plan: { enabled: true, role: "plan", model: "carbon", thinking: "high", webSearch: false, attachProject: true, onceOnly: true },
-      review: { enabled: true, role: "review", model: "carbon", thinking: "high", webSearch: false, attachProject: true, onceOnly: true },
-      none: { enabled: true, role: "none" },
-    };
-
     const CSS = `
 .dge-pill-btn {
   display: inline-flex;
@@ -264,114 +250,16 @@ window.__ModuleLoader__.load({
   padding: 8px 4px 2px;
   font-size: 12px;
   line-height: 1.5;
-  opacity: 0.75;
+  opacity: 0.78;
 }
-.dge-preset-grid {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 5px;
-  margin-bottom: 10px;
-}
-.dge-preset-btn {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 1px;
-  padding: 6px 4px;
-  border-radius: 8px;
-  border: 1px solid var(--dsw-alias-border-l1, rgba(127, 127, 127, 0.18));
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  cursor: pointer;
-  transition: background 0.12s ease, border-color 0.12s ease;
-}
-.dge-preset-btn:hover {
-  background: var(--dsw-alias-bg-hover, rgba(127, 127, 127, 0.08));
-}
-.dge-preset-btn.is-selected {
-  background: rgba(16, 185, 129, 0.12);
-  border-color: rgba(16, 185, 129, 0.48);
-  color: #059669;
-  font-weight: 600;
-}
-.dge-preset-title {
-  font-size: 12px;
-  line-height: 1.2;
-}
-.dge-preset-sub {
-  font-size: 10px;
-  opacity: 0.68;
-}
-.dge-check.is-disabled {
-  opacity: 0.48;
-  cursor: not-allowed;
-}
-.dge-check.is-disabled input {
-  cursor: not-allowed;
-}
-.dge-handover {
-  margin-top: 9px;
-  padding: 8px 9px;
-  border-radius: 9px;
-  border: 1px solid var(--dsw-alias-border-l1, rgba(127, 127, 127, 0.18));
-  background: var(--dsw-alias-bg-secondary, rgba(127, 127, 127, 0.07));
-  font-size: 11.5px;
-}
-.dge-handover-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  margin-bottom: 5px;
-}
-.dge-handover-meta {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-weight: 500;
-}
-.dge-verdict-badge {
-  display: inline-block;
-  padding: 1px 6px;
-  border-radius: 999px;
-  font-size: 10.5px;
-  font-weight: 700;
-  letter-spacing: 0.02em;
-}
-.dge-verdict-badge.is-pass {
-  background: rgba(16, 185, 129, 0.16);
-  color: #059669;
-}
-.dge-verdict-badge.is-block {
-  background: rgba(239, 68, 68, 0.16);
-  color: #dc2626;
-}
-.dge-handover-btn {
-  width: 100%;
-  border: 1px solid rgba(16, 185, 129, 0.36);
-  border-radius: 7px;
-  padding: 5px 8px;
-  background: rgba(16, 185, 129, 0.10);
-  color: #059669;
-  font: inherit;
-  font-size: 11.5px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: background 0.12s ease;
-}
-.dge-handover-btn:hover {
-  background: rgba(16, 185, 129, 0.18);
-}
-.dge-handover-tip {
-  margin-top: 4px;
+.dge-web-tip {
+  margin-top: 8px;
+  padding-top: 7px;
+  border-top: 1px dashed var(--dsw-alias-border-l1, rgba(127, 127, 127, 0.16));
   font-size: 11px;
-  opacity: 0.8;
+  line-height: 1.45;
+  color: var(--dsw-alias-text-secondary, inherit);
+  opacity: 0.78;
 }
 .dge-model-opt {
   display: flex;
@@ -514,64 +402,15 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function formatShortPillText(st, models, thinkingLevels, roles) {
+    function formatShortPillText(st, models, thinkingLevels) {
       if (!st?.enabled) return "反重力池";
       const m = (models || FALLBACK_MODELS).find((x) => x.id === st.model) || FALLBACK_MODELS[1];
       const t = (thinkingLevels || FALLBACK_THINKING).find((x) => x.id === st.thinking) || FALLBACK_THINKING[1];
-      const roleId = st.role || "none";
-      if (roleId !== "none") {
-        const r = (roles || FALLBACK_ROLES).find((x) => x.id === roleId);
-        const roleLabel = r ? r.label : roleId;
-        const parts = ["网页", roleLabel, m.shortName || m.name];
-        if (m.id !== "auto") parts.push(t.label);
-        if (st.webSearch) parts.push("联网");
-        if (st.attachProject) parts.push("带项目");
-        if (st.continueChat) parts.push("续聊");
-        return parts.join(" · ");
-      }
       const parts = ["网页免费", m.shortName || m.name];
       if (m.id !== "auto") parts.push(t.label);
       if (st.webSearch) parts.push("联网");
       if (st.attachProject) parts.push("带项目");
-      if (st.continueChat) parts.push("续聊");
       return parts.join(" · ");
-    }
-
-    function fillComposerInputWithoutSending(text) {
-      if (typeof document === "undefined") return false;
-      const selectors = [
-        "textarea[data-testid='composer-input']",
-        "textarea[placeholder]",
-        "textarea",
-        "[contenteditable='true'][role='textbox']",
-        "[contenteditable='true']"
-      ];
-      let target = null;
-      for (const sel of selectors) {
-        const list = Array.from(document.querySelectorAll(sel));
-        const visible = list.find((el) => el && el.offsetParent !== null && !el.disabled && !el.readOnly);
-        if (visible) {
-          target = visible;
-          break;
-        }
-      }
-      if (!target) return false;
-      try {
-        target.focus?.();
-        if (target.tagName === "TEXTAREA" || target.tagName === "INPUT") {
-          const proto = target.tagName === "TEXTAREA" ? window.HTMLTextAreaElement?.prototype : window.HTMLInputElement?.prototype;
-          const setter = proto && Object.getOwnPropertyDescriptor(proto, "value")?.set;
-          if (setter) setter.call(target, text);
-          else target.value = text;
-        } else {
-          target.textContent = text;
-        }
-        target.dispatchEvent(new Event("input", { bubbles: true }));
-        target.dispatchEvent(new Event("change", { bubbles: true }));
-        return true;
-      } catch {
-        return false;
-      }
     }
 
     function createOutsourceComponents() {
@@ -584,12 +423,10 @@ window.__ModuleLoader__.load({
 
       function useOutsourceController(sessionId) {
         const [data, setData] = useState({
-          state: { enabled: false, role: "none", model: "neon", thinking: "medium", webSearch: false, onceOnly: true, keepHistory: false, attachProject: false, continueChat: false, lastChatUrl: "" },
-          roles: FALLBACK_ROLES,
+          state: { enabled: false, model: "neon", thinking: "medium", webSearch: false, onceOnly: true, keepHistory: false, attachProject: false },
           models: FALLBACK_MODELS,
           thinkingLevels: FALLBACK_THINKING,
           browser: { connected: false },
-          latest: null,
         });
         const [loading, setLoading] = useState(false);
 
@@ -647,8 +484,8 @@ window.__ModuleLoader__.load({
       }
 
       function computePopoverPosition(anchorEl) {
-        const width = 304;
-        const estHeight = 420;
+        const width = 300;
+        const estHeight = 320;
         const margin = 10;
         const vw = typeof window !== "undefined" ? window.innerWidth : 1200;
         const vh = typeof window !== "undefined" ? window.innerHeight : 800;
@@ -668,13 +505,9 @@ window.__ModuleLoader__.load({
       function DualPoolPopover({ open, anchorRef, data, loading, onClose, onRefresh, onMutate }) {
         const popRef = useRef(null);
         const [pos, setPos] = useState(() => computePopoverPosition(anchorRef?.current));
-        const [handoverTip, setHandoverTip] = useState("");
 
         useEffect(() => {
-          if (!open) {
-            setHandoverTip("");
-            return;
-          }
+          if (!open) return;
           setPos(computePopoverPosition(anchorRef?.current));
           const reposition = () => setPos(computePopoverPosition(anchorRef?.current));
           const onPointerDown = (e) => {
@@ -699,70 +532,10 @@ window.__ModuleLoader__.load({
 
         if (!open) return null;
 
-        const st = data?.state || { enabled: false, role: "none", model: "neon", thinking: "medium", webSearch: false, onceOnly: true, keepHistory: false, attachProject: false, continueChat: false, lastChatUrl: "" };
+        const st = data?.state || { enabled: false, model: "neon", thinking: "medium", webSearch: false, onceOnly: true, keepHistory: false, attachProject: false };
         const models = Array.isArray(data?.models) && data.models.length ? data.models : FALLBACK_MODELS;
         const thinkingLevels = Array.isArray(data?.thinkingLevels) && data.thinkingLevels.length ? data.thinkingLevels : FALLBACK_THINKING;
         const connected = Boolean(data?.browser?.connected);
-        const activeRole = st.role || "none";
-        const availableChatUrl = st.lastChatUrl || data?.latest?.lastChatUrl || "";
-        const latestRec = data?.latest?.latest || null;
-        const latestRoleLabel = latestRec
-          ? ((FALLBACK_ROLES.find((r) => r.id === latestRec.role)?.label) || latestRec.role || "自由")
-          : "";
-
-        const handleSwitchToAgyWithHandover = async () => {
-          if (!latestRec?.resultFile) return;
-          await onMutate({ enabled: false });
-          const handoverMsg = `请读取最新网页双子星成品 ${latestRec.resultFile}，按方案汇报计划后本地实施，完成后把改动与测试摘要写进 双子星外包成果/最新施工回执.md。`;
-          const filled = fillComposerInputWithoutSending(handoverMsg);
-          if (filled) {
-            setHandoverTip("已切回反重力并填入交接语（请核对后手动发送）");
-            return;
-          }
-          try {
-            if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-              await navigator.clipboard.writeText(handoverMsg);
-              setHandoverTip("已切回反重力并复制交接语，请粘贴后发送");
-              return;
-            }
-          } catch {}
-          setHandoverTip(`已切回反重力，请手动查阅：${latestRec.resultFile}`);
-        };
-
-        const renderHandoverBar = () => {
-          if (!latestRec || !latestRec.resultFile) return null;
-          const verdict = latestRec.verdict || "UNKNOWN";
-          return h(
-            "div",
-            { className: "dge-handover" },
-            h(
-              "div",
-              { className: "dge-handover-head" },
-              h(
-                "span",
-                { className: "dge-handover-meta", title: latestRec.resultFile },
-                `最近成品 · ${latestRoleLabel}${latestRec.actualLabel ? ` (${latestRec.actualLabel})` : ""}`,
-              ),
-              verdict === "PASS" || verdict === "BLOCK"
-                ? h(
-                    "span",
-                    { className: `dge-verdict-badge ${verdict === "PASS" ? "is-pass" : "is-block"}` },
-                    verdict,
-                  )
-                : null,
-            ),
-            h(
-              "button",
-              {
-                type: "button",
-                className: "dge-handover-btn",
-                onClick: handleSwitchToAgyWithHandover,
-              },
-              "切回反重力并填入交接语",
-            ),
-            handoverTip ? h("div", { className: "dge-handover-tip" }, handoverTip) : null,
-          );
-        };
 
         const content = h(
           "div",
@@ -794,21 +567,16 @@ window.__ModuleLoader__.load({
               {
                 type: "button",
                 className: `dge-seg-btn is-web${st.enabled ? " is-active" : ""}`,
-                onClick: () => onMutate({ enabled: true }),
+                onClick: () => onMutate({ enabled: true, role: "none" }),
               },
               "Gemini 网页免费池",
             ),
           ),
           !st.enabled
             ? h(
-                React.Fragment,
-                null,
-                h(
-                  "div",
-                  { className: "dge-agy-note" },
-                  "当前使用左侧选中的反重力模型；点击上方「Gemini 网页免费池」将直接通过本机专属浏览器直连网页版 Gemini，彻底绕开反重力、0 消耗 AGY 额度。",
-                ),
-                renderHandoverBar(),
+                "div",
+                { className: "dge-agy-note" },
+                "当前使用本地反重力模型（可直接改文件、跑命令）。若刚在网页端聊好方案，新开线程直接说「按刚才网页聊的做」即可自动接上。",
               )
             : h(
                 React.Fragment,
@@ -831,25 +599,6 @@ window.__ModuleLoader__.load({
                       onClick: () => onRefresh(true),
                     },
                     renderRefreshIcon(h),
-                  ),
-                ),
-                h("div", { className: "dge-sec-label" }, "工作流预设"),
-                h(
-                  "div",
-                  { className: "dge-preset-grid" },
-                  FALLBACK_ROLES.map((r) =>
-                    h(
-                      "button",
-                      {
-                        key: r.id,
-                        type: "button",
-                        className: `dge-preset-btn${activeRole === r.id ? " is-selected" : ""}`,
-                        title: r.desc,
-                        onClick: () => onMutate(WORKFLOW_PRESETS[r.id] || { enabled: true, role: r.id }),
-                      },
-                      h("span", { className: "dge-preset-title" }, r.label),
-                      h("span", { className: "dge-preset-sub" }, r.desc),
-                    ),
                   ),
                 ),
                 h("div", { className: "dge-sec-label" }, "网页模型"),
@@ -936,26 +685,12 @@ window.__ModuleLoader__.load({
                     }),
                     h("span", null, "保留网页记录"),
                   ),
-                  h(
-                    "label",
-                    {
-                      className: `dge-check${availableChatUrl ? "" : " is-disabled"}`,
-                      title: availableChatUrl ? `续聊原网页：${availableChatUrl}` : "需先保留历史完成一轮",
-                    },
-                    h("input", {
-                      type: "checkbox",
-                      disabled: !availableChatUrl,
-                      checked: Boolean(st.continueChat && availableChatUrl),
-                      onChange: (e) => onMutate(
-                        e.target.checked
-                          ? { continueChat: true, keepHistory: true }
-                          : { continueChat: false }
-                      ),
-                    }),
-                    h("span", null, "续聊原网页"),
-                  ),
                 ),
-                renderHandoverBar(),
+                h(
+                  "div",
+                  { className: "dge-web-tip" },
+                  "直聊什么都能问，回答会自动存成 .md 文件；想本地动手时，新开线程直接说「按刚才网页聊的做」即可。",
+                ),
               ),
         );
 
@@ -971,9 +706,9 @@ window.__ModuleLoader__.load({
         const [open, setOpen] = useState(false);
         const btnRef = useRef(null);
 
-        const st = data?.state || { enabled: false, role: "none", model: "neon", thinking: "medium", webSearch: false, onceOnly: true, keepHistory: false, attachProject: false, continueChat: false };
+        const st = data?.state || { enabled: false, model: "neon", thinking: "medium", webSearch: false, onceOnly: true, keepHistory: false, attachProject: false };
         const connected = Boolean(data?.browser?.connected);
-        const label = formatShortPillText(st, data?.models, data?.thinkingLevels, data?.roles);
+        const label = formatShortPillText(st, data?.models, data?.thinkingLevels);
 
         return h(
           React.Fragment,
@@ -1015,9 +750,9 @@ window.__ModuleLoader__.load({
         const [open, setOpen] = useState(false);
         const rowRef = useRef(null);
 
-        const st = data?.state || { enabled: false, role: "none", model: "neon", thinking: "medium", webSearch: false, onceOnly: true, keepHistory: false, attachProject: false, continueChat: false };
+        const st = data?.state || { enabled: false, model: "neon", thinking: "medium", webSearch: false, onceOnly: true, keepHistory: false, attachProject: false };
         const connected = Boolean(data?.browser?.connected);
-        const label = formatShortPillText(st, data?.models, data?.thinkingLevels, data?.roles);
+        const label = formatShortPillText(st, data?.models, data?.thinkingLevels);
 
         return h(
           React.Fragment,

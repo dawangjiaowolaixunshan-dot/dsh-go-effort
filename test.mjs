@@ -39,8 +39,13 @@ import {
   updateLatestIndex,
   archiveWebGeminiResult,
   buildSetupAndSendRunCode,
-  isValidGeminiAppUrl
+  isValidGeminiAppUrl,
+  isGenericWebGeminiRefusal
 } from "./web-gemini-runner.js";
+import {
+  extractMessageText,
+  buildCompactHistoryContext
+} from "./outsource.js";
 
 test("encode and decode effort model ids cleanly", () => {
   const id = encodeEffortModelId("antigravity", "gemini-4-neon", "high");
@@ -658,7 +663,7 @@ test("role prompt wrapping and review verdict extraction cover PASS/BLOCK/UNKNOW
   assert.match(reviewPrompt, /VERDICT: BLOCK/);
 
   const noneWithFiles = wrapPromptWithRole("帮我修复一下这个 bug", "none", { hasAttachedMaterials: true });
-  assert.match(noneWithFiles, /由本地工程师负责代码落地/);
+  assert.equal(noneWithFiles, "帮我修复一下这个 bug");
   assert.equal(wrapPromptWithRole("今天天气不错", "none", { hasAttachedMaterials: false }), "今天天气不错");
 
   assert.equal(extractReviewVerdict("开头说明\n**VERDICT: PASS**\n细节"), "PASS");
@@ -831,7 +836,7 @@ test("LATEST.json updates byRole and preserves lastChatUrl across roles", () => 
   }
 });
 
-test("installOutsourcePreStepHook injects minimal one-shot path handover note when switching back to AGY", async () => {
+test("installOutsourcePreStepHook keeps user messages clean when returning to AGY and warns gently on refusal", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wg-handover-"));
   try {
     const store = createOutsourceStore({
@@ -854,14 +859,16 @@ test("installOutsourcePreStepHook injects minimal one-shot path handover note wh
 
     installOutsourcePreStepHook(fakeCtx, store, () => {}, queue);
     let capturedTestSummary = "";
+    let emitRefusal = false;
     installOutsourceLlmStreamHook(fakeCtx, store, queue, {
       async *executeRunner(args) {
         capturedTestSummary = args.testSummary || "";
         yield {
           kind: "done",
-          body: bigBody,
-          role: "review",
-          verdict: "PASS",
+          body: emitRefusal ? "我只是一个语言模型，理解不了这个问题，因此没法帮上忙。" : bigBody,
+          role: emitRefusal ? "none" : "review",
+          verdict: emitRefusal ? "UNKNOWN" : "PASS",
+          isRefusal: emitRefusal,
           actualLabel: "Carbon 高",
           url: "https://gemini.google.com/app/thread99",
           resultFile,
@@ -878,28 +885,109 @@ test("installOutsourcePreStepHook injects minimal one-shot path handover note wh
       async () => ({ kind: "accept", messages: [u1] })
     );
     const s1 = llmStreamHandler({ sessionId: "sess-ho", messages: [u1] }, () => (async function* () {})());
-    for await (const _ of s1) {}
+    let out1 = "";
+    for await (const ev of s1) {
+      if (ev.type === "text-delta") out1 += ev.text;
+    }
     assert.match(capturedTestSummary, /PASS 10 tests/);
+    assert.match(out1, /已自动存盘/);
+    assert.equal(store.getLastArtifact("sess-ho")?.verdict, "PASS");
 
-    // Now enabled auto-reset to false (back to AGY). Next user message receives 2-line handover note ONCE.
+    // Returning to AGY keeps the user message untouched (no forced handover prefix).
     const u2 = { id: "u2", role: "user", content: [{ type: "text", text: "按结果继续" }], source: { kind: "user" } };
     const res2 = await preStepHandler(
       { step: 1, agent: { session: { id: "sess-ho", header: { cwd: tmpDir } } }, messages: [u2] },
       async () => ({ kind: "accept", messages: [u2] })
     );
-    const injectedText = res2.messages[0].content[0].text;
-    assert.match(injectedText, /【网页双子星交接便签】/);
-    assert.ok(injectedText.includes(resultFile));
-    assert.match(injectedText, /结论：PASS/);
-    assert.doesNotMatch(injectedText, /结尾标记/);
+    assert.equal(res2.messages[0].content[0].text, "按结果继续");
 
-    // Third turn should NOT repeat handover note
-    const u3 = { id: "u3", role: "user", content: "普通追问", source: { kind: "user" } };
-    const res3 = await preStepHandler(
+    // Refusal response shows a friendly notice and preserves the previous good artifact.
+    emitRefusal = true;
+    store.update("sess-ho", { enabled: true, role: "none", model: "carbon", thinking: "high", onceOnly: true });
+    const u3 = { id: "u3", role: "user", content: "再问一个问题", source: { kind: "user" } };
+    await preStepHandler(
       { step: 1, agent: { session: { id: "sess-ho", header: { cwd: tmpDir } } }, messages: [u3] },
       async () => ({ kind: "accept", messages: [u3] })
     );
-    assert.equal(res3.messages[0].content, "普通追问");
+    const s3 = llmStreamHandler({ sessionId: "sess-ho", messages: [u3] }, () => (async function* () {})());
+    let out3 = "";
+    for await (const ev of s3) {
+      if (ev.type === "text-delta") out3 += ev.text;
+    }
+    assert.match(out3, /温馨提示/);
+    assert.match(out3, /未覆盖/);
+    assert.equal(store.getLastArtifact("sess-ho")?.verdict, "PASS");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("extractMessageText and buildCompactHistoryContext strip reasoning, tool logs, footers, and refusals", () => {
+  const mixedAssistant = {
+    role: "assistant",
+    content: [
+      { type: "reasoning", text: "Internal english chain-of-thought and 彻底绕开反重力 progress log" },
+      { type: "tool-call", text: "should never leak" },
+      { type: "text", text: "这是给用户看的干净正文。\n\n---\n> 🌐 由 **Gemini 网页免费池（Carbon 高）** 完成 · 耗时 12 秒" }
+    ]
+  };
+  assert.doesNotMatch(extractMessageText(mixedAssistant), /Internal english|彻底绕开反重力|should never leak/);
+  assert.match(extractMessageText(mixedAssistant), /这是给用户看的干净正文/);
+
+  const refusalAssistant = {
+    role: "assistant",
+    content: [{ type: "text", text: "我只会生成文本，你提出的问题超出了我的程序逻辑范畴。" }]
+  };
+  const u1 = { id: "u1", role: "user", content: [{ type: "text", text: "第一句" }], source: { kind: "user" } };
+  const u2 = { id: "u2", role: "user", content: [{ type: "text", text: "当前句" }], source: { kind: "user" } };
+  const ctx = buildCompactHistoryContext([u1, mixedAssistant, refusalAssistant, u2], "u2");
+  assert.match(ctx, /用户：第一句/);
+  assert.match(ctx, /助手：这是给用户看的干净正文。/);
+  assert.doesNotMatch(ctx, /网页免费池/);
+  assert.doesNotMatch(ctx, /Internal english|彻底绕开反重力/);
+  assert.doesNotMatch(ctx, /程序逻辑范畴/);
+  assert.doesNotMatch(ctx, /当前句/);
+});
+
+test("isGenericWebGeminiRefusal detects boilerplate refusals and prevents overwriting LATEST.json", () => {
+  assert.equal(isGenericWebGeminiRefusal("我只是一个语言模型，理解不了这个问题，因此没法帮上忙。"), true);
+  assert.equal(isGenericWebGeminiRefusal("我只会生成文本，你提出的问题超出了我的程序逻辑范畴。"), true);
+  assert.equal(isGenericWebGeminiRefusal("我是一个文本 AI，这超出了我的能力范围。"), true);
+  assert.equal(isGenericWebGeminiRefusal("I'm just a language model and can't help with that."), true);
+  assert.equal(isGenericWebGeminiRefusal("这是一个完整的四年级背单词比赛 HTML 规划方案，分为词库导入、听音拼写、错词本三个核心模块。"), false);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wg-refusal-"));
+  try {
+    const goodFile = archiveWebGeminiResult({
+      cwd: tmpDir,
+      title: "好方案",
+      promptText: "规划一下",
+      body: "## 完整规划\n1. 听音拼写\n2. 冲刺计时",
+      role: "none",
+      actualModel: "Carbon 高",
+      webSearch: false,
+      keepHistory: true,
+      url: "https://gemini.google.com/app/good123",
+      elapsedSec: 15
+    });
+    const refusalFile = archiveWebGeminiResult({
+      cwd: tmpDir,
+      title: "拒答",
+      promptText: "再问一下",
+      body: "我只是一个语言模型，理解不了这个问题，因此没法帮上忙。",
+      role: "none",
+      actualModel: "Carbon 高",
+      webSearch: false,
+      keepHistory: false,
+      url: "",
+      elapsedSec: 4
+    });
+    assert.ok(fs.existsSync(refusalFile));
+    assert.match(fs.readFileSync(refusalFile, "utf8"), /未覆盖 LATEST\.json/);
+
+    const idx = readLatestIndex(tmpDir);
+    assert.equal(idx.latest.resultFile, goodFile);
+    assert.equal(idx.lastChatUrl, "https://gemini.google.com/app/good123");
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
