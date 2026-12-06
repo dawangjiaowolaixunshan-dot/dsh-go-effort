@@ -1441,6 +1441,8 @@ test("isGenericWebGeminiRefusal covers new refusal variants without false positi
   assert.equal(isGenericWebGeminiRefusal("由于程序代码的局限，我没法办到。"), true);
   assert.equal(isGenericWebGeminiRefusal("抱歉，由于系统设计的限制，我暂时无法协助处理。"), true);
   assert.equal(isGenericWebGeminiRefusal("我是一个大型语言模型，超出了我的能力范围。"), true);
+  assert.equal(isGenericWebGeminiRefusal("我只是一个文本 AI，在这方面没法帮到你。"), true);
+  assert.equal(isGenericWebGeminiRefusal("抱歉，我只是一个文本 AI，帮不到你。"), true);
 
   // Must not false-positive on normal technical analysis discussing code limitations
   const techAnalysis =
