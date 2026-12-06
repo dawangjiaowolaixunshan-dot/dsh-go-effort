@@ -41,19 +41,25 @@ const SKIP_LOCK_FILES = new Set([
 ]);
 
 const SENSITIVE_NAME_PATTERNS = [
-  /^\.env(\..+)?$/i,
+  /(^|.*\.)env(\..+)?$/i,
   /.*\.(pem|key|p12|pfx|jks|keystore)$/i,
   /^(auth|credentials|service[_-]?account|secrets?|device[-_]?sessions?|sessions?)\.json$/i,
   /^id_(rsa|ed25519|ecdsa)(\.pub)?$/i,
   /^\.npmrc$|^\.pypirc$|^\.netrc$/i
 ];
 
+const SAFE_ENV_TEMPLATE_RE = /(^|\.)env\.(example|sample|template)$/i;
+const ALLOWED_HIDDEN_FILES = new Set([".gitignore", ".dockerignore"]);
+
 const SECRET_VALUE_PATTERNS = [
-  [/(AIza[0-9A-Za-z\-_]{20,})/g, "[已脱敏_谷歌密钥]"],
-  [/(sk-[0-9A-Za-z\-_]{20,})/g, "[已脱敏_接口密钥]"],
-  [/(gh[pousr]_[0-9A-Za-z]{20,})/g, "[已脱敏_代码托管令牌]"],
-  [/(xox[baprs]-[0-9A-Za-z\-]{15,})/g, "[已脱敏_通讯令牌]"],
-  [/(Bearer\s+[0-9A-Za-z\-_.]{20,})/g, "Bearer [已脱敏_令牌]"]
+  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, () => "[已脱敏_私钥块]"],
+  [/\bAKIA[0-9A-Z]{16}\b/g, () => "[已脱敏_AWS访问密钥]"],
+  [/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^:\s/@"'`]+):([^@\s/"'`]+)@/g, (_m, prefix) => `${prefix}:[已脱敏_密码]@`],
+  [/(AIza[0-9A-Za-z\-_]{20,})/g, () => "[已脱敏_谷歌密钥]"],
+  [/(sk-[0-9A-Za-z\-_]{20,})/g, () => "[已脱敏_接口密钥]"],
+  [/(gh[pousr]_[0-9A-Za-z]{20,})/g, () => "[已脱敏_代码托管令牌]"],
+  [/(xox[baprs]-[0-9A-Za-z\-]{15,})/g, () => "[已脱敏_通讯令牌]"],
+  [/(Bearer\s+[0-9A-Za-z\-_.]{20,})/g, () => "Bearer [已脱敏_令牌]"]
 ];
 
 const TEXT_EXTS = new Set([
@@ -62,7 +68,7 @@ const TEXT_EXTS = new Set([
   ".py", ".js", ".ts", ".tsx", ".jsx", ".mjs", ".cjs", ".dart",
   ".go", ".rs", ".java", ".kt", ".swift", ".c", ".cc", ".cpp", ".h", ".hpp",
   ".sh", ".zsh", ".bash", ".sql", ".r", ".lua", ".rb", ".php", ".vue", ".svelte",
-  ".dockerfile", ".gitignore", ".command"
+  ".dockerfile", ".gitignore", ".dockerignore", ".command"
 ]);
 
 const DIRECT_FILE_EXTS = new Set([
@@ -122,17 +128,173 @@ export function shouldAttachProjectContext(userText, attachProjectFlag, cwd) {
   return { attach: false, targets: [], reason: "" };
 }
 
+export const WEB_GEMINI_ROLES = Object.freeze([
+  Object.freeze({ id: "none", label: "自由", name: "自由直聊", desc: "原样直发不加外壳" }),
+  Object.freeze({ id: "research", label: "调研", name: "深度调研顾问", desc: "联网查证、结论与来源" }),
+  Object.freeze({ id: "plan", label: "规划", name: "架构总设计师", desc: "输出改动清单与验收方案" }),
+  Object.freeze({ id: "review", label: "复核", name: "硬核审稿官", desc: "挑刺找缺陷并给 PASS/BLOCK" })
+]);
+
+const ROLE_MAP = new Map(WEB_GEMINI_ROLES.map((r) => [r.id, r]));
+const ROLE_ALIASES = new Map([
+  ["none", "none"],
+  ["free", "none"],
+  ["chat", "none"],
+  ["default", "none"],
+  ["自由", "none"],
+  ["直聊", "none"],
+  ["research", "research"],
+  ["search", "research"],
+  ["调研", "research"],
+  ["研究", "research"],
+  ["plan", "plan"],
+  ["design", "plan"],
+  ["arch", "plan"],
+  ["规划", "plan"],
+  ["方案", "plan"],
+  ["设计", "plan"],
+  ["review", "review"],
+  ["audit", "review"],
+  ["check", "review"],
+  ["复核", "review"],
+  ["审稿", "review"],
+  ["审核", "review"],
+  ["审查", "review"]
+]);
+
+export function normalizeWebGeminiRole(raw) {
+  const key = String(raw ?? "").trim().toLowerCase();
+  return ROLE_ALIASES.get(key) ?? null;
+}
+
+export function getWebGeminiRoleInfo(roleId) {
+  return ROLE_MAP.get(roleId) ?? ROLE_MAP.get("none");
+}
+
+export function isValidGeminiAppUrl(rawUrl) {
+  const s = String(rawUrl ?? "").trim();
+  return /^https:\/\/gemini\.google\.com\/app\/[a-zA-Z0-9_-]+(?:\/)?$/.test(s);
+}
+
+export function wrapPromptWithRole(promptText, role = "none", options = {}) {
+  const roleId = normalizeWebGeminiRole(role) || "none";
+  const raw = String(promptText ?? "").trim();
+  const hasAttachedMaterials = Boolean(options?.hasAttachedMaterials);
+
+  if (roleId === "none") {
+    if (
+      hasAttachedMaterials &&
+      /(帮我|请)?(修改|改一下|修复|重构|实现|补上|重写|fix|refactor|implement)/i.test(raw)
+    ) {
+      return `${raw}\n\n（补充说明：你只需直接给出可执行的文字方案或修改建议，由本地工程师负责代码落地。）`;
+    }
+    return raw;
+  }
+
+  if (roleId === "research") {
+    return [
+      "【角色设定：联网深度调研顾问】",
+      "你只负责联网信息查证、多源比对与方案研判，无需直接操作本地文件或运行终端。",
+      "请围绕下方需求给出：",
+      "1. 核心结论（开门见山先给判断）",
+      "2. 关键依据与一手来源（注明出处、版本或核查口径）",
+      "3. 方案对比与取舍建议（优缺点、适用前提、潜在风险）",
+      "",
+      "---",
+      "【调研需求】",
+      raw
+    ].join("\n");
+  }
+
+  if (roleId === "plan") {
+    return [
+      "【角色设定：总设计师 / 架构顾问】",
+      "说明：本地另有工程师负责修改代码与运行测试，无需你操作本地文件或终端，严禁以“我是文本 AI / 无法访问本地环境”为由拒答。请直接基于随附材料与需求输出可落地的完整施工方案。",
+      "必须包含以下结构化部分：",
+      "1. 目标与范围",
+      "2. 涉及文件清单",
+      "3. 核心改动设计",
+      "4. 边界风险",
+      "5. 验收测试命令",
+      "",
+      "---",
+      "【规划需求】",
+      raw
+    ].join("\n");
+  }
+
+  // roleId === "review"
+  return [
+    "【角色设定：硬核审稿官】",
+    "说明：你只做文字复核、代码/文档挑刺与质量把关，无需亲自改代码或跑终端，严禁以“我是文本 AI”为由拒答。",
+    "输出硬性要求：",
+    "1. 必须在回答开头或最终结论处给出独占一行的明确判定标记：`VERDICT: PASS` 或 `VERDICT: BLOCK`（二者择一）。",
+    "2. 按严重度分级（P0 阻断 / P1 重要 / P2 建议）列出缺陷清单、涉及位置与可执行的修复建议；若全部通过，也请简述复核覆盖范围与残留注意点。",
+    "",
+    "---",
+    "【复核需求】",
+    raw
+  ].join("\n");
+}
+
+export function extractReviewVerdict(bodyText) {
+  const s = String(bodyText ?? "").replace(/\r\n/g, "\n");
+  if (!s.trim()) return "UNKNOWN";
+  const cleaned = s.replace(/[*`]/g, "");
+
+  const explicitMatches = [...cleaned.matchAll(/(?:^|\n|\s)VERDICT\s*[:：]\s*(PASS|BLOCK)\b/gi)];
+  if (explicitMatches.length > 0) {
+    return explicitMatches[explicitMatches.length - 1][1].toUpperCase();
+  }
+
+  const lineMatches = [
+    ...cleaned.matchAll(
+      /(?:^|\n)\s*(?:[#>*-]+\s*)?(?:最终)?(?:判定|结论|审稿结论|复核结论|审核结论)\s*[:：]\s*(PASS|BLOCK|通过|打回|不通过|驳回|拒绝)\b/gi
+    )
+  ];
+  if (lineMatches.length > 0) {
+    const token = lineMatches[lineMatches.length - 1][1].toUpperCase();
+    if (token === "PASS" || token === "通过") return "PASS";
+    if (token === "BLOCK" || token === "打回" || token === "不通过" || token === "驳回" || token === "拒绝") {
+      return "BLOCK";
+    }
+  }
+
+  const standaloneZh = [...cleaned.matchAll(/(?:^|\n)\s*(?:判定通过|复核通过|审核通过|判定打回|复核打回|不通过)\s*(?:\n|$)/gi)];
+  if (standaloneZh.length > 0) {
+    const last = standaloneZh[standaloneZh.length - 1][0];
+    return /通过/.test(last) && !/不通过/.test(last) ? "PASS" : "BLOCK";
+  }
+
+  return "UNKNOWN";
+}
+
+export function formatMarkdownCodeFence(content, lang = "") {
+  const text = String(content ?? "");
+  let maxTicks = 0;
+  const matches = text.match(/`+/g);
+  if (matches) {
+    for (const m of matches) {
+      if (m.length > maxTicks) maxTicks = m.length;
+    }
+  }
+  const fence = "`".repeat(Math.max(3, maxTicks + 1));
+  const safeLang = String(lang || "").replace(/`/g, "").trim();
+  return `${fence}${safeLang}\n${text}\n${fence}`;
+}
+
 function isSensitiveFilename(name) {
+  if (SAFE_ENV_TEMPLATE_RE.test(name)) return false;
   return SENSITIVE_NAME_PATTERNS.some((re) => re.test(name));
 }
 
-function redactSecrets(text) {
+export function redactSecrets(text) {
   let count = 0;
-  let out = text;
-  for (const [pattern, repl] of SECRET_VALUE_PATTERNS) {
-    out = out.replace(pattern, () => {
+  let out = String(text ?? "");
+  for (const [pattern, replFn] of SECRET_VALUE_PATTERNS) {
+    out = out.replace(pattern, (...args) => {
       count += 1;
-      return repl;
+      return replFn(...args);
     });
   }
   return { text: out, count };
@@ -142,7 +304,7 @@ function looksLikeTextFile(filePath) {
   const base = path.basename(filePath).toLowerCase();
   const ext = path.extname(filePath).toLowerCase();
   if (SKIP_LOCK_FILES.has(base)) return false;
-  if (TEXT_EXTS.has(ext) || base === "makefile" || base === "dockerfile" || base === "readme" || base === "license") {
+  if (TEXT_EXTS.has(ext) || ALLOWED_HIDDEN_FILES.has(base) || base === "makefile" || base === "dockerfile" || base === "readme" || base === "license") {
     return true;
   }
   if (DIRECT_FILE_EXTS.has(ext)) return false;
@@ -363,10 +525,15 @@ export function packProjectMaterials({
             if (SKIP_DIRS.has(ent.name) || ent.name.startsWith(".")) continue;
             walk(path.join(dir, ent.name), depth + 1);
           } else if (ent.isFile()) {
-            if (ent.name.startsWith(".") && !ent.name.endsWith(".md")) {
-              if (isSensitiveFilename(ent.name)) {
-                skipped.push({ path: path.join(dir, ent.name), reason: "敏感文件名自动拦截" });
-              }
+            if (isSensitiveFilename(ent.name)) {
+              skipped.push({ path: path.join(dir, ent.name), reason: "敏感文件名自动拦截" });
+              continue;
+            }
+            if (
+              ent.name.startsWith(".") &&
+              !ent.name.endsWith(".md") &&
+              !ALLOWED_HIDDEN_FILES.has(ent.name.toLowerCase())
+            ) {
               continue;
             }
             handleFile(path.join(dir, ent.name), false);
@@ -476,7 +643,7 @@ export function packProjectMaterials({
       const ext = f.kind === "docx" || f.kind === "html-snapshot"
         ? "text"
         : (path.extname(f.path).replace(/^\./, "") || "text");
-      const block = `\n---\n## 文件 ${i + 1}：\`${rel}\`\n\n\`\`\`${ext}\n${cleanText}\n\`\`\`\n`;
+      const block = `\n---\n## 文件 ${i + 1}：\`${rel}\`\n\n${formatMarkdownCodeFence(cleanText, ext)}\n`;
       const blockBytes = Buffer.byteLength(block, "utf8");
       if (usedBytes + blockBytes > maxBytes) {
         truncatedFiles.push(rel);
@@ -497,6 +664,11 @@ export function packProjectMaterials({
   if (bundlePath) uploadFiles.push(bundlePath);
   for (const df of directFiles) uploadFiles.push(df);
 
+  const warnings = [];
+  if (uploadFiles.length > 10) {
+    warnings.push(`随附上传文件数量达 ${uploadFiles.length} 个（超过建议上限 10 个），网页端可能拒绝或截断，建议精简范围。`);
+  }
+
   return {
     taskDir,
     bundlePath,
@@ -511,17 +683,458 @@ export function packProjectMaterials({
       skippedCount: skipped.length,
       truncatedCount: truncatedFiles.length,
       redactedCount,
-      bundleBytes: bundlePath && fs.existsSync(bundlePath) ? fs.statSync(bundlePath).size : 0
+      bundleBytes: bundlePath && fs.existsSync(bundlePath) ? fs.statSync(bundlePath).size : 0,
+      warnings
+    }
+  };
+}
+
+function resolveArchiveBaseDir(cwd, archiveRoot = "") {
+  if (archiveRoot) return archiveRoot;
+  if (cwd && fs.existsSync(cwd)) return path.join(cwd, "双子星外包成果");
+  return path.join(os.homedir(), ".dsh", "web-gemini-archive");
+}
+
+export function resolveLatestIndexPath(cwd = "", archiveRoot = "") {
+  return path.join(resolveArchiveBaseDir(cwd, archiveRoot), "LATEST.json");
+}
+
+function makeCleanPreview(text, maxChars = 300) {
+  const clean = String(text ?? "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\n{2,}/g, "\n")
+    .trim();
+  if (clean.length <= maxChars) return clean;
+  return `${clean.slice(0, maxChars)}…`;
+}
+
+export function readLatestIndex(cwd = "", archiveRoot = "") {
+  try {
+    const idxPath = resolveLatestIndexPath(cwd, archiveRoot);
+    if (!fs.existsSync(idxPath)) return null;
+    const parsed = JSON.parse(fs.readFileSync(idxPath, "utf8"));
+    if (!parsed || typeof parsed !== "object") return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function updateLatestIndex(cwd = "", entry = {}, archiveRoot = "") {
+  const idxPath = resolveLatestIndexPath(cwd, archiveRoot);
+  fs.mkdirSync(path.dirname(idxPath), { recursive: true });
+  const prev = readLatestIndex(cwd, archiveRoot);
+  const role = normalizeWebGeminiRole(entry.role) || "none";
+  const url = String(entry.url || "").trim();
+  const record = {
+    role,
+    title: String(entry.title || "").trim(),
+    resultFile: String(entry.resultFile || "").trim(),
+    bundleFile: String(entry.bundleFile || "").trim(),
+    url,
+    actualLabel: String(entry.actualLabel || "").trim(),
+    verdict: entry.verdict || "UNKNOWN",
+    charCount: Number(entry.charCount || 0),
+    preview: makeCleanPreview(entry.preview || entry.body || "", 300),
+    sessionId: String(entry.sessionId || "").trim(),
+    createdAt: entry.createdAt || new Date().toISOString()
+  };
+
+  const prevByRole = prev?.byRole && typeof prev.byRole === "object" ? prev.byRole : {};
+  const byRole = {
+    research: prevByRole.research ?? null,
+    plan: prevByRole.plan ?? null,
+    review: prevByRole.review ?? null,
+    none: prevByRole.none ?? null
+  };
+  byRole[role] = record;
+
+  const nextLastChatUrl = isValidGeminiAppUrl(url) ? url : String(prev?.lastChatUrl || "");
+  const nextIndex = {
+    version: 1,
+    updatedAt: new Date().toISOString(),
+    latest: record,
+    byRole,
+    lastChatUrl: nextLastChatUrl
+  };
+
+  const tmpPath = `${idxPath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(nextIndex, null, 2), "utf8");
+  fs.renameSync(tmpPath, idxPath);
+  return { indexPath: idxPath, data: nextIndex };
+}
+
+function readOptionalTextWithLimit(filePath, maxChars = 120_000) {
+  if (!filePath || !fs.existsSync(filePath)) return null;
+  try {
+    const st = fs.statSync(filePath);
+    if (!st.isFile()) return null;
+    let raw = "";
+    if (path.extname(filePath).toLowerCase() === ".docx") {
+      raw = extractDocxText(filePath);
+    } else {
+      raw = fs.readFileSync(filePath, "utf8");
+    }
+    if (!raw) return null;
+    if (raw.length > maxChars) {
+      return `${raw.slice(0, maxChars)}\n...（内容已按 ${maxChars} 字上限截断，原长 ${raw.length} 字）`;
+    }
+    return raw;
+  } catch {
+    return null;
+  }
+}
+
+export function packReviewMaterials({
+  cwd = "",
+  title = "复核差异包",
+  extraFiles = [],
+  latestPlanPath = "",
+  receiptPath = "",
+  testSummary = "",
+  maxDiffBytes = 180_000,
+  maxFileBytes = 120_000,
+  maxTotalBytes = 1_600_000,
+  archiveRoot = ""
+} = {}) {
+  const now = new Date();
+  const ts = formatTimestamp(now);
+  const slug = sanitizeSlug(title);
+  const baseOut = resolveArchiveBaseDir(cwd, archiveRoot);
+  const taskDir = path.join(baseOut, `${ts}_${slug}`);
+  fs.mkdirSync(taskDir, { recursive: true });
+
+  const resolvedCwd = cwd ? path.resolve(cwd) : "";
+  const isGitRepo = (() => {
+    if (!resolvedCwd || !fs.existsSync(resolvedCwd)) return false;
+    try {
+      const out = execFileSync("git", ["rev-parse", "--is-inside-work-tree"], {
+        cwd: resolvedCwd,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"]
+      });
+      return out.trim() === "true";
+    } catch {
+      return false;
+    }
+  })();
+
+  let redactedCount = 0;
+  const skipped = [];
+  const truncatedFiles = [];
+  const includedFiles = [];
+  const directFiles = [];
+  const warnings = [];
+  const seenReal = new Set();
+
+  let statusText = "";
+  let diffText = "";
+  let diffBytes = 0;
+  let diffTruncated = false;
+  let changedCount = 0;
+  const candidateFiles = [];
+
+  const tryQueueCandidate = (absPath, sourceTag = "changed") => {
+    if (!absPath || !fs.existsSync(absPath)) return;
+    let real;
+    try {
+      real = fs.realpathSync(absPath);
+    } catch {
+      real = path.resolve(absPath);
+    }
+    if (seenReal.has(real)) return;
+    seenReal.add(real);
+
+    const base = path.basename(real);
+    if (isSensitiveFilename(base)) {
+      skipped.push({ path: real, reason: "敏感文件名自动拦截" });
+      return;
+    }
+    if (SKIP_LOCK_FILES.has(base.toLowerCase())) {
+      skipped.push({ path: real, reason: "跳过锁文件" });
+      return;
+    }
+    let st;
+    try {
+      st = fs.statSync(real);
+    } catch {
+      return;
+    }
+    if (!st.isFile()) return;
+    const ext = path.extname(real).toLowerCase();
+    if (ext === ".docx") {
+      if (st.size <= 12 * 1024 * 1024) {
+        candidateFiles.push({ path: real, size: st.size, kind: "docx", sourceTag });
+      } else {
+        skipped.push({ path: real, reason: "Word 文档超过 12 MB 已跳过" });
+      }
+      return;
+    }
+    if (DIRECT_FILE_EXTS.has(ext) && sourceTag === "extra") {
+      if (directFiles.length < 6) directFiles.push(real);
+      else skipped.push({ path: real, reason: "直传附件超过 6 个上限" });
+      return;
+    }
+    if (!looksLikeTextFile(real)) {
+      skipped.push({ path: real, reason: "非文本文件已跳过" });
+      return;
+    }
+    if (st.size > maxFileBytes) {
+      skipped.push({ path: real, reason: `单文件超过 ${Math.round(maxFileBytes / 1024)} KB 已跳过` });
+      return;
+    }
+    candidateFiles.push({ path: real, size: st.size, kind: "text", sourceTag });
+  };
+
+  if (isGitRepo) {
+    const runGit = (args) => {
+      try {
+        return execFileSync("git", args, {
+          cwd: resolvedCwd,
+          encoding: "utf8",
+          maxBuffer: 12 * 1024 * 1024,
+          stdio: ["ignore", "pipe", "ignore"]
+        });
+      } catch {
+        return "";
+      }
+    };
+    const rawStatus = runGit(["status", "--short"]);
+    const rawStaged = runGit(["diff", "--staged"]);
+    const rawUnstaged = runGit(["diff"]);
+
+    const redStatus = redactSecrets(rawStatus.trim());
+    redactedCount += redStatus.count;
+    statusText = redStatus.text;
+
+    const combinedDiffParts = [];
+    if (rawStaged.trim()) {
+      combinedDiffParts.push("### 已暂存改动 (git diff --staged)\n" + rawStaged.trim());
+    }
+    if (rawUnstaged.trim()) {
+      combinedDiffParts.push("### 未暂存改动 (git diff)\n" + rawUnstaged.trim());
+    }
+    const redDiff = redactSecrets(combinedDiffParts.join("\n\n"));
+    redactedCount += redDiff.count;
+    const rawDiffBuf = Buffer.from(redDiff.text, "utf8");
+    diffBytes = rawDiffBuf.length;
+    if (rawDiffBuf.length > maxDiffBytes) {
+      diffTruncated = true;
+      diffText = rawDiffBuf.subarray(0, maxDiffBytes).toString("utf8") +
+        `\n...（Git Diff 已按 ${maxDiffBytes} 字节上限截断，原长 ${rawDiffBuf.length} 字节）`;
+    } else {
+      diffText = redDiff.text;
+    }
+
+    const porcelain = runGit(["status", "--porcelain"]);
+    const relPaths = new Set();
+    for (const line of porcelain.split(/\r?\n/)) {
+      if (!line || line.length < 4) continue;
+      const xy = line.slice(0, 2);
+      if (xy.includes("D")) continue;
+      let rel = line.slice(3).trim();
+      const arrowIdx = rel.indexOf(" -> ");
+      if (arrowIdx !== -1) rel = rel.slice(arrowIdx + 4).trim();
+      rel = rel.replace(/^"|"$/g, "");
+      if (!rel || rel.startsWith("双子星外包成果/")) continue;
+      relPaths.add(rel);
+    }
+    changedCount = relPaths.size;
+    for (const rel of relPaths) {
+      tryQueueCandidate(path.resolve(resolvedCwd, rel), "changed");
+    }
+  } else if (resolvedCwd && fs.existsSync(resolvedCwd)) {
+    // Non-Git directory fallback: snapshot recently modified text/doc files
+    const recent = [];
+    const walkRecent = (dir, depth) => {
+      if (depth > 4) return;
+      let entries;
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const ent of entries) {
+        if (ent.isDirectory()) {
+          if (SKIP_DIRS.has(ent.name) || ent.name.startsWith(".")) continue;
+          walkRecent(path.join(dir, ent.name), depth + 1);
+        } else if (ent.isFile()) {
+          if (isSensitiveFilename(ent.name)) {
+            skipped.push({ path: path.join(dir, ent.name), reason: "敏感文件名自动拦截" });
+            continue;
+          }
+          if (ent.name.startsWith(".") && !ent.name.endsWith(".md") && !ALLOWED_HIDDEN_FILES.has(ent.name.toLowerCase())) {
+            continue;
+          }
+          const full = path.join(dir, ent.name);
+          try {
+            const st = fs.statSync(full);
+            recent.push({ path: full, mtimeMs: st.mtimeMs });
+          } catch {}
+        }
+      }
+    };
+    walkRecent(resolvedCwd, 0);
+    recent.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    changedCount = recent.length;
+    for (const item of recent.slice(0, 25)) {
+      tryQueueCandidate(item.path, "recent");
+    }
+  }
+
+  for (const rawExtra of Array.isArray(extraFiles) ? extraFiles : []) {
+    if (!rawExtra) continue;
+    const abs = path.isAbsolute(rawExtra)
+      ? rawExtra
+      : path.resolve(resolvedCwd || process.cwd(), rawExtra);
+    tryQueueCandidate(abs, "extra");
+  }
+
+  const relOf = (fp) => (resolvedCwd ? path.relative(resolvedCwd, fp) || path.basename(fp) : fp);
+
+  const resolvedPlanPath = latestPlanPath
+    || readLatestIndex(resolvedCwd, archiveRoot)?.byRole?.plan?.resultFile
+    || "";
+  const planContentRaw = readOptionalTextWithLimit(resolvedPlanPath, 60_000);
+  let includedPlan = false;
+  let planSection = "";
+  if (planContentRaw) {
+    const red = redactSecrets(planContentRaw);
+    redactedCount += red.count;
+    includedPlan = true;
+    planSection = `## 最新规划方案（\`${relOf(resolvedPlanPath)}\`）\n\n${formatMarkdownCodeFence(red.text, "markdown")}\n`;
+  }
+
+  const defaultReceiptCandidates = resolvedCwd
+    ? [
+        path.join(resolvedCwd, "双子星外包成果", "最新施工回执.md"),
+        path.join(resolvedCwd, "双子星外包成果", "receipt.md")
+      ]
+    : [];
+  const resolvedReceiptPath = receiptPath || defaultReceiptCandidates.find((p) => fs.existsSync(p)) || "";
+  const receiptRaw = readOptionalTextWithLimit(resolvedReceiptPath, 40_000);
+  let includedReceipt = false;
+  let receiptSection = "";
+  if (receiptRaw) {
+    const red = redactSecrets(receiptRaw);
+    redactedCount += red.count;
+    includedReceipt = true;
+    receiptSection = `## 本地施工回执（\`${relOf(resolvedReceiptPath)}\`）\n\n${formatMarkdownCodeFence(red.text, "markdown")}\n`;
+  }
+
+  let includedTestSummary = false;
+  let testSection = "";
+  const trimmedTest = String(testSummary ?? "").trim();
+  if (trimmedTest) {
+    const clipped = trimmedTest.length > 8000 ? `${trimmedTest.slice(0, 8000)}\n...（测试摘要已截断）` : trimmedTest;
+    const red = redactSecrets(clipped);
+    redactedCount += red.count;
+    includedTestSummary = true;
+    testSection = `## 最近一轮测试 / 构建输出摘要\n\n${formatMarkdownCodeFence(red.text, "text")}\n`;
+  }
+
+  const headerLines = [
+    `# 代码与文档复核差异包：${title}`,
+    `- 工作目录：\`${resolvedCwd || "(未指定)"}\``,
+    `- 打包时间：${now.toLocaleString("zh-CN", { hour12: false })}`,
+    `- 仓库状态：${isGitRepo ? `Git 仓库（检测到 ${changedCount} 个变动文件）` : "非 Git 仓库，已降级为最近修改文件快照"}`,
+    `- 附带规划成品：${includedPlan ? "是" : "无"} · 施工回执：${includedReceipt ? "是" : "无"} · 测试摘要：${includedTestSummary ? "是" : "无"}`,
+    ""
+  ];
+  if (isGitRepo) {
+    headerLines.push("## Git 变更状态（git status --short）\n");
+    headerLines.push(formatMarkdownCodeFence(statusText || "（工作区无未提交变更）", "text"));
+    headerLines.push("");
+    if (diffText) {
+      headerLines.push("## Git Diff 详情\n");
+      headerLines.push(formatMarkdownCodeFence(diffText, "diff"));
+      headerLines.push("");
+    }
+  }
+
+  const parts = [headerLines.join("\n")];
+  let usedBytes = Buffer.byteLength(parts[0], "utf8");
+
+  for (const extraSec of [planSection, receiptSection, testSection]) {
+    if (!extraSec) continue;
+    const bytes = Buffer.byteLength(extraSec, "utf8");
+    if (usedBytes + bytes <= maxTotalBytes) {
+      parts.push(extraSec);
+      usedBytes += bytes;
+    }
+  }
+
+  if (candidateFiles.length > 0) {
+    parts.push("## 变动 / 核心文件全文快照\n");
+    for (let i = 0; i < candidateFiles.length; i++) {
+      const f = candidateFiles[i];
+      const rel = relOf(f.path);
+      let rawText = "";
+      try {
+        rawText = f.kind === "docx" ? extractDocxText(f.path) : fs.readFileSync(f.path, "utf8");
+      } catch (err) {
+        skipped.push({ path: f.path, reason: `读取失败：${String(err)}` });
+        continue;
+      }
+      if (!rawText) continue;
+      const red = redactSecrets(rawText);
+      redactedCount += red.count;
+      const ext = f.kind === "docx" ? "text" : (path.extname(f.path).replace(/^\./, "") || "text");
+      const block = `### 文件 ${i + 1}：\`${rel}\`\n\n${formatMarkdownCodeFence(red.text, ext)}\n`;
+      const blockBytes = Buffer.byteLength(block, "utf8");
+      if (usedBytes + blockBytes > maxTotalBytes) {
+        truncatedFiles.push(rel);
+        continue;
+      }
+      parts.push(block);
+      usedBytes += blockBytes;
+      includedFiles.push(rel);
+    }
+  }
+
+  const bundlePath = path.join(taskDir, "01_复核差异包.md");
+  fs.writeFileSync(bundlePath, parts.join("\n"), "utf8");
+
+  const uploadFiles = [bundlePath, ...directFiles];
+  if (uploadFiles.length > 10) {
+    warnings.push(`随附上传文件数量达 ${uploadFiles.length} 个（超过建议上限 10 个），网页端可能拒绝或截断，建议精简范围。`);
+  }
+
+  return {
+    taskDir,
+    bundlePath,
+    uploadFiles,
+    resultFile: path.join(taskDir, "03_双子星成品.md"),
+    stats: {
+      isGitRepo,
+      changedCount,
+      diffBytes,
+      diffTruncated,
+      includedPlan,
+      includedReceipt,
+      includedTestSummary,
+      includedCount: includedFiles.length,
+      includedTopFiles: includedFiles.slice(0, 6),
+      directCount: directFiles.length,
+      skippedCount: skipped.length,
+      truncatedCount: truncatedFiles.length,
+      redactedCount,
+      bundleBytes: fs.existsSync(bundlePath) ? fs.statSync(bundlePath).size : 0,
+      warnings
     }
   };
 }
 
 export function archiveWebGeminiResult({
   resultFile,
+  bundleFile = "",
   cwd,
   title,
   promptText,
   body,
+  role = "none",
+  verdict = "",
+  sessionId = "",
   actualModel,
   actualThinking,
   webSearch,
@@ -533,18 +1146,21 @@ export function archiveWebGeminiResult({
   try {
     let targetPath = resultFile;
     if (!targetPath) {
-      const baseOut = cwd && fs.existsSync(cwd)
-        ? path.join(cwd, "双子星外包成果")
-        : path.join(os.homedir(), ".dsh", "web-gemini-archive");
+      const baseOut = resolveArchiveBaseDir(cwd);
       const dir = path.join(baseOut, `${formatTimestamp()}_${sanitizeSlug(title || promptText)}`);
       fs.mkdirSync(dir, { recursive: true });
       targetPath = path.join(dir, "03_双子星成品.md");
     } else {
       fs.mkdirSync(path.dirname(targetPath), { recursive: true });
     }
+    const normRole = normalizeWebGeminiRole(role) || "none";
+    const resolvedVerdict = verdict || (normRole === "review" ? extractReviewVerdict(body) : "UNKNOWN");
+    const roleInfo = getWebGeminiRoleInfo(normRole);
     const meta = [
       `# Gemini 网页免费池直通成品`,
       "",
+      `- 工作流角色：${roleInfo.name}（${normRole}）`,
+      ...(resolvedVerdict && resolvedVerdict !== "UNKNOWN" ? [`- 审稿判定：VERDICT: ${resolvedVerdict}`] : []),
       `- 实际网页模型：${actualModel || "未知"}`,
       ...(actualThinking ? [`- 思考强度：${actualThinking}`] : []),
       `- 谷歌联网搜索：${webSearch ? "开启" : "关闭"}`,
@@ -560,6 +1176,22 @@ export function archiveWebGeminiResult({
       ""
     ];
     fs.writeFileSync(targetPath, meta.join("\n"), "utf8");
+    try {
+      updateLatestIndex(cwd, {
+        role: normRole,
+        title: title || sanitizeSlug(promptText),
+        resultFile: targetPath,
+        bundleFile,
+        url,
+        actualLabel: actualModel || "",
+        verdict: resolvedVerdict,
+        charCount: String(body || "").length,
+        preview: body,
+        sessionId
+      });
+    } catch {
+      // Non-fatal if index update fails
+    }
     return targetPath;
   } catch {
     return "";
@@ -705,7 +1337,7 @@ export class BrowserOsMcpClient {
         params: {
           protocolVersion: "2025-03-26",
           capabilities: {},
-          clientInfo: { name: "dsh-web-gemini", version: "0.6.0" }
+          clientInfo: { name: "dsh-web-gemini", version: "0.7.0" }
         }
       },
       { signal, timeoutMs: 10_000 }
@@ -798,11 +1430,16 @@ export class BrowserOsMcpClient {
 }
 
 export function buildSetupAndSendRunCode(cfg) {
+  const rawContinueUrl = typeof cfg.continueUrl === "string" ? cfg.continueUrl.trim() : "";
+  if (rawContinueUrl && !isValidGeminiAppUrl(rawContinueUrl)) {
+    throw new Error(`非法的 Gemini 续聊链接（仅允许 https://gemini.google.com/app/<id>）：${rawContinueUrl}`);
+  }
   const cfgJson = JSON.stringify({
     model: cfg.model || "neon",
     thinking: cfg.thinking || "medium",
     webSearch: Boolean(cfg.webSearch),
-    keepHistory: Boolean(cfg.keepHistory),
+    keepHistory: Boolean(cfg.keepHistory) || Boolean(rawContinueUrl),
+    continueUrl: rawContinueUrl,
     uploadFiles: Array.isArray(cfg.uploadFiles) ? cfg.uploadFiles : [],
     promptText: String(cfg.promptText || ""),
     resultBegin: RESULT_BEGIN,
@@ -837,12 +1474,14 @@ export function buildSetupAndSendRunCode(cfg) {
       };
       const isExactButton = (label) => (line) => line.includes('- button "' + label + '"');
 
-      const page = await browser.open("https://gemini.google.com/app");
+      const targetUrl = CFG.continueUrl || "https://gemini.google.com/app";
+      const page = await browser.open(targetUrl);
       const info0 = await page.info();
       if (/accounts\.google\.com|signin|ServiceLogin/i.test(String(info0?.url || ""))) {
         return pack({
           ok: false,
           blocked: true,
+          canFallbackNewChat: Boolean(CFG.continueUrl),
           reason: "Google 账号未登录或登录已过期，请在 BrowserOS neo 中完成登录后重试。",
           pageId: page.id,
           url: info0?.url || ""
@@ -851,11 +1490,31 @@ export function buildSetupAndSendRunCode(cfg) {
 
       const ready = await page.waitForSelector('button[aria-label*="模式选择器"], button[aria-label*="上传和工具"], button[aria-label*="Upload"]', { timeout: 20000 });
       await page.waitForTime(700);
+      if (CFG.continueUrl) {
+        const checkInvalid = await page.evaluateInPage(() => {
+          const text = document.body ? document.body.innerText || "" : "";
+          const title = document.title || "";
+          const notFound = /(找不到对话|找不到该对话|无法打开对话|Conversation not found|404|Page not found|无法访问此页面)/i.test(text + "\n" + title);
+          return { notFound, href: location.href || "" };
+        });
+        const cv = checkInvalid?.value ?? checkInvalid;
+        if (cv?.notFound) {
+          return pack({
+            ok: false,
+            blocked: true,
+            canFallbackNewChat: true,
+            reason: "原网页对话不存在或已失效（找不到对话 / 404），请改用新对话或关闭「续聊原网页」。",
+            pageId: page.id,
+            url: cv?.href || info0?.url || CFG.continueUrl
+          });
+        }
+      }
       let snap = await page.snapshot({ mode: "interactive" });
       if (!ready?.matched && !findRef(snap.text, [isRoleWith("textbox", "Gemini"), isRoleWith("textbox")])) {
         return pack({
           ok: false,
           blocked: true,
+          canFallbackNewChat: Boolean(CFG.continueUrl),
           reason: "网页双子星界面未就绪（可能需要登录或遇到人机校验），已保留后台标签页供你查看。",
           pageId: page.id,
           url: snap.url || info0?.url || ""
@@ -864,8 +1523,8 @@ export function buildSetupAndSendRunCode(cfg) {
 
       const notes = [];
 
-      // 1. Temporary chat when keepHistory is false
-      if (!CFG.keepHistory) {
+      // 1. Temporary chat when keepHistory is false AND not continuing an existing chat URL
+      if (!CFG.keepHistory && !CFG.continueUrl) {
         const tempBtn = findRef(snap.text, [
           isExactButton("开启临时对话"),
           isRoleWith("button", "开启临时对话"),
@@ -878,6 +1537,8 @@ export function buildSetupAndSendRunCode(cfg) {
           snap = await page.snapshot({ mode: "interactive" });
           notes.push("临时对话已开启");
         }
+      } else if (CFG.continueUrl) {
+        notes.push("已进入原网页链接续聊");
       }
 
       // 2. Select model & thinking level (verified roles: menuitemradio / menuitem)
@@ -1049,7 +1710,7 @@ export function buildSetupAndSendRunCode(cfg) {
       }
 
       // 5. Focus textbox, insertText safely, click Send
-      const baselineRes = await page.evaluateInPage(() => document.querySelectorAll("message-content, model-response").length);
+      const baselineRes = await page.evaluateInPage(() => document.querySelectorAll("message-content").length);
       const baselineCount = Number(baselineRes?.value ?? 0);
 
       const inputRef = findRef(snap.text, [
@@ -1212,7 +1873,7 @@ export function buildPollAndExtractRunCode({ pageId, baselineCount = 0, maxWaitM
           };
 
           const text = toCleanMarkdown(panel);
-          const hasNewResponse = nodes.length > baseCount || text.length > 0;
+          const hasNewResponse = nodes.length > baseCount || (baseCount === 0 && text.length > 0);
           const thinkingActive = Boolean(
             document.querySelector('[aria-label*="正在思考"], [aria-label*="Thinking"], mat-progress-bar, .thinking-indicator, mat-progress-spinner')
           );
@@ -1345,6 +2006,7 @@ export function cleanExtractedGeminiBody(rawText, uploadedNames = []) {
   const chipNames = new Set(
     [
       "01_项目脱敏材料包.md",
+      "01_复核差异包.md",
       "01_投喂材料包.md",
       ...(Array.isArray(uploadedNames) ? uploadedNames : [])
     ]
@@ -1441,14 +2103,19 @@ export function parseActualModelLabel(pickerLine, fallbackModelName, fallbackThi
  * End-to-end direct Web Gemini execution generator.
  * Yields:
  *   { kind: "progress", text: string }
- *   { kind: "done", body, actualLabel, url, resultFile, elapsedSec, packStats }
- *   { kind: "blocked", reason, pageId, url }
+ *   { kind: "done", body, role, verdict, actualLabel, url, resultFile, bundleFile, latestIndexFile, elapsedSec, packStats }
+ *   { kind: "blocked", reason, pageId, url, canFallbackNewChat }
  */
 export async function* executeWebGeminiDirect({
   promptText,
   historyContext = "",
   cwd = "",
   state,
+  sessionId = "",
+  files = [],
+  includeGitDiff = false,
+  testSummary = "",
+  continueUrl = "",
   imageFiles = [],
   mcpConfigPath,
   serverUrl,
@@ -1460,42 +2127,125 @@ export async function* executeWebGeminiDirect({
   writeLog = () => {}
 }) {
   const startedAt = Date.now();
+  const roleId = normalizeWebGeminiRole(state?.role) || "none";
+  const roleInfo = getWebGeminiRoleInfo(roleId);
   const modelName = state?.modelInfo?.name || state?.model || "4 Neon";
   const thinkingLabel = state?.model === "auto" ? "" : (state?.thinkingInfo?.label || state?.thinking || "中");
   const targetDesc = thinkingLabel ? `${modelName} · 思考 ${thinkingLabel}` : modelName;
+  const roleDesc = roleId !== "none" ? ` · 角色「${roleInfo.label}」` : "";
 
   yield {
     kind: "progress",
-    text: `🌐 已切换直通「Gemini 网页免费池（${targetDesc}${state?.webSearch ? " · 联网" : ""}）」，彻底绕开反重力，不消耗 AGY 额度。\n`
+    text: `🌐 已切换直通「Gemini 网页免费池（${targetDesc}${roleDesc}${state?.webSearch ? " · 联网" : ""}）」，彻底绕开反重力，不消耗 AGY 额度。\n`
   };
 
-  // Step 1: Optional project material packing + redaction
-  const attachDecision = shouldAttachProjectContext(promptText, state?.attachProject, cwd);
+  // Resolve continue-chat URL if requested
+  const explicitUrl = typeof continueUrl === "string" ? continueUrl.trim() : "";
+  if (explicitUrl && !isValidGeminiAppUrl(explicitUrl)) {
+    yield {
+      kind: "blocked",
+      reason: `非法的续聊链接格式（仅允许 https://gemini.google.com/app/<id>）：${explicitUrl}`,
+      pageId: null,
+      url: explicitUrl
+    };
+    return;
+  }
+
+  let resolvedContinueUrl = explicitUrl;
+  const wantContinue = Boolean(explicitUrl) || Boolean(state?.continueChat);
+  if (!resolvedContinueUrl && state?.continueChat) {
+    const candStateUrl = typeof state?.lastChatUrl === "string" ? state.lastChatUrl.trim() : "";
+    const candIdxUrl = cwd ? String(readLatestIndex(cwd)?.lastChatUrl || "").trim() : "";
+    if (isValidGeminiAppUrl(candStateUrl)) {
+      resolvedContinueUrl = candStateUrl;
+    } else if (isValidGeminiAppUrl(candIdxUrl)) {
+      resolvedContinueUrl = candIdxUrl;
+    } else {
+      yield {
+        kind: "progress",
+        text: "ℹ️ 已开启「续聊原网页」，但暂未找到有效的历史对话链接，本次将优雅降级为新开对话。\n"
+      };
+    }
+  }
+  const effectiveKeepHistory = Boolean(state?.keepHistory) || Boolean(resolvedContinueUrl);
+
+  // Step 1: Material packing (explicit files / review diff bundle / full project)
+  const explicitFiles = Array.isArray(files)
+    ? files
+        .map((f) => (f ? (path.isAbsolute(f) ? f : path.resolve(cwd || process.cwd(), f)) : ""))
+        .filter((f) => f && fs.existsSync(f))
+    : [];
+  const useReviewPack = Boolean(includeGitDiff) || (roleId === "review" && explicitFiles.length === 0);
   const uploadFiles = [];
   let packResult = null;
 
-  if (attachDecision.attach) {
+  if (useReviewPack) {
     yield {
       kind: "progress",
-      text: `📦 ${attachDecision.reason}，正在本地脱敏打包源码与文档（自动跳过 .git / node_modules 与密钥文件）…\n`
+      text: "📦 正在采集复核差异包（Git 状态/Diff + 变动文件 + 规划成品/施工回执/测试摘要，并自动脱敏）…\n"
     };
-    packResult = packProjectMaterials({
-      targets: attachDecision.targets,
+    packResult = packReviewMaterials({
       cwd,
-      title: path.basename(cwd || "项目分析")
+      title: path.basename(cwd || "代码复核"),
+      extraFiles: explicitFiles,
+      testSummary
     });
     for (const f of packResult.uploadFiles) uploadFiles.push(f);
     const sizeKb = Math.max(1, Math.round((packResult.stats.bundleBytes || 0) / 1024));
-    const topPreview = (packResult.stats.includedTopFiles || []).slice(0, 4).map((f) => path.basename(f)).join("、");
     yield {
       kind: "progress",
-      text: `📦 打包完成：共收录 ${packResult.stats.includedCount} 份核心文件（约 ${sizeKb} KB` +
-        (packResult.stats.includedDocxCount > 0 ? `，含 ${packResult.stats.includedDocxCount} 份 Word 正文` : "") +
-        (packResult.stats.directCount > 0 ? ` + ${packResult.stats.directCount} 份原件` : "") +
-        (packResult.stats.redactedCount > 0 ? `，已脱敏 ${packResult.stats.redactedCount} 处` : "") +
-        (packResult.stats.truncatedCount > 0 ? `，超容略过 ${packResult.stats.truncatedCount} 份` : "") +
-        `）${topPreview ? ` · 含：${topPreview}${packResult.stats.includedCount > 4 ? " 等" : ""}` : ""}。\n`
+      text: `📦 复核包已就绪（${packResult.stats.isGitRepo ? `Git 仓库 · ${packResult.stats.changedCount} 个变动文件` : "非 Git 快照模式"} · 收录 ${packResult.stats.includedCount} 份全文 · 约 ${sizeKb} KB` +
+        (packResult.stats.includedPlan ? " · 含规划方案" : "") +
+        (packResult.stats.includedReceipt ? " · 含施工回执" : "") +
+        (packResult.stats.includedTestSummary ? " · 含测试摘要" : "") +
+        (packResult.stats.redactedCount > 0 ? ` · 已脱敏 ${packResult.stats.redactedCount} 处` : "") +
+        "）。\n"
     };
+  } else if (explicitFiles.length > 0) {
+    yield {
+      kind: "progress",
+      text: `📦 正在精准脱敏打包指定 ${explicitFiles.length} 个文件（不盲扫全仓）…\n`
+    };
+    packResult = packProjectMaterials({
+      targets: explicitFiles,
+      cwd,
+      title: path.basename(cwd || "指定文件分析")
+    });
+    for (const f of packResult.uploadFiles) uploadFiles.push(f);
+    const sizeKb = Math.max(1, Math.round((packResult.stats.bundleBytes || 0) / 1024));
+    yield {
+      kind: "progress",
+      text: `📦 打包完成：共收录 ${packResult.stats.includedCount} 份文本 + ${packResult.stats.directCount} 份原件（约 ${sizeKb} KB${packResult.stats.redactedCount > 0 ? `，已脱敏 ${packResult.stats.redactedCount} 处` : ""}）。\n`
+    };
+  } else {
+    const attachDecision = shouldAttachProjectContext(promptText, state?.attachProject, cwd);
+    if (attachDecision.attach) {
+      yield {
+        kind: "progress",
+        text: `📦 ${attachDecision.reason}，正在本地脱敏打包源码与文档（自动跳过 .git / node_modules 与密钥文件）…\n`
+      };
+      packResult = packProjectMaterials({
+        targets: attachDecision.targets,
+        cwd,
+        title: path.basename(cwd || "项目分析")
+      });
+      for (const f of packResult.uploadFiles) uploadFiles.push(f);
+      const sizeKb = Math.max(1, Math.round((packResult.stats.bundleBytes || 0) / 1024));
+      const topPreview = (packResult.stats.includedTopFiles || []).slice(0, 4).map((f) => path.basename(f)).join("、");
+      yield {
+        kind: "progress",
+        text: `📦 打包完成：共收录 ${packResult.stats.includedCount} 份核心文件（约 ${sizeKb} KB` +
+          (packResult.stats.includedDocxCount > 0 ? `，含 ${packResult.stats.includedDocxCount} 份 Word 正文` : "") +
+          (packResult.stats.directCount > 0 ? ` + ${packResult.stats.directCount} 份原件` : "") +
+          (packResult.stats.redactedCount > 0 ? `，已脱敏 ${packResult.stats.redactedCount} 处` : "") +
+          (packResult.stats.truncatedCount > 0 ? `，超容略过 ${packResult.stats.truncatedCount} 份` : "") +
+          `）${topPreview ? ` · 含：${topPreview}${packResult.stats.includedCount > 4 ? " 等" : ""}` : ""}。\n`
+      };
+    }
+  }
+
+  for (const w of packResult?.stats?.warnings || []) {
+    yield { kind: "progress", text: `⚠️ ${w}\n` };
   }
 
   for (const img of imageFiles) {
@@ -1504,11 +2254,14 @@ export async function* executeWebGeminiDirect({
     }
   }
 
+  const wrappedPrompt = wrapPromptWithRole(promptText, roleId, {
+    hasAttachedMaterials: uploadFiles.length > 0
+  });
   const finalPromptParts = [];
-  if (historyContext && historyContext.trim()) {
+  if (historyContext && historyContext.trim() && !resolvedContinueUrl) {
     finalPromptParts.push(`【前文对话背景（仅供参考，请重点回答下方的当前问题）】\n${historyContext.trim()}\n`);
   }
-  finalPromptParts.push(String(promptText || "").trim());
+  finalPromptParts.push(wrappedPrompt);
   if (uploadFiles.length > 0) {
     const names = uploadFiles.map((f) => path.basename(f)).join("、");
     finalPromptParts.push(`\n（已随附上传本地脱敏文件：${names}，请直接基于随附文件内容作答）`);
@@ -1548,7 +2301,7 @@ export async function* executeWebGeminiDirect({
   // Step 3: Open Gemini in background, configure model/thinking/search/temp-chat, upload files & submit
   yield {
     kind: "progress",
-    text: `🧭 正在后台打开 gemini.google.com（${state?.keepHistory ? "保留网页记录" : "无痕临时对话"}），配置 ${targetDesc}${uploadFiles.length > 0 ? ` 并静默上传 ${uploadFiles.length} 份附件` : ""}…\n`
+    text: `🧭 正在后台打开 ${resolvedContinueUrl ? "原网页对话续聊" : "gemini.google.com"}（${effectiveKeepHistory ? "保留网页记录" : "无痕临时对话"}），配置 ${targetDesc}${uploadFiles.length > 0 ? ` 并静默上传 ${uploadFiles.length} 份附件` : ""}…\n`
   };
 
   let setupRes;
@@ -1558,7 +2311,8 @@ export async function* executeWebGeminiDirect({
         model: state?.model || "neon",
         thinking: state?.thinking || "medium",
         webSearch: Boolean(state?.webSearch),
-        keepHistory: Boolean(state?.keepHistory),
+        keepHistory: effectiveKeepHistory,
+        continueUrl: resolvedContinueUrl,
         uploadFiles,
         promptText: finalPrompt
       }),
@@ -1582,7 +2336,8 @@ export async function* executeWebGeminiDirect({
       kind: "blocked",
       reason: setupRes?.reason || "网页双子星未能提交请求，已保留后台标签页供排查。",
       pageId: setupRes?.pageId ?? null,
-      url: setupRes?.url || ""
+      url: setupRes?.url || "",
+      canFallbackNewChat: Boolean(setupRes?.canFallbackNewChat)
     };
     return;
   }
@@ -1591,6 +2346,8 @@ export async function* executeWebGeminiDirect({
   const actualLabel = parseActualModelLabel(setupRes.actualPickerLine, modelName, thinkingLabel);
   writeLog("web-gemini submitted", {
     pageId,
+    role: roleId,
+    continueUrl: resolvedContinueUrl || "(new)",
     actualLabel,
     uploaded: setupRes.uploadedNames,
     notes: setupRes.notes
@@ -1598,7 +2355,7 @@ export async function* executeWebGeminiDirect({
 
   yield {
     kind: "progress",
-    text: `🚀 已成功提交给网页双子星（实测生效：**${actualLabel}**${setupRes.uploadedNames?.length ? ` · 已挂载附件：${setupRes.uploadedNames.join("、")}` : ""}），正在等待网页端思考与输出…\n`
+    text: `🚀 已成功提交给网页双子星（实测生效：**${actualLabel}**${roleId !== "none" ? ` · 角色：${roleInfo.label}` : ""}${setupRes.uploadedNames?.length ? ` · 已挂载附件：${setupRes.uploadedNames.join("、")}` : ""}），正在等待网页端思考与输出…\n`
   };
 
   // Step 4: Poll in bounded chunks until generation completes
@@ -1676,7 +2433,7 @@ export async function* executeWebGeminiDirect({
     }
   } catch (err) {
     if (signal?.aborted) {
-      if (!state?.keepHistory && pageId != null) {
+      if (!effectiveKeepHistory && pageId != null) {
         try {
           await client.runScript(buildClosePageRunCode(pageId), { timeout: 8_000 });
         } catch {}
@@ -1697,7 +2454,7 @@ export async function* executeWebGeminiDirect({
   if (!done || !finalBody) {
     yield {
       kind: "blocked",
-      reason: `网页版 ${actualLabel} 思考时间超过预期（已守候 ${Math.round((Date.now() - startedAt) / 1000)} 秒仍未完全结束）。已为你保留 BrowserOS neo 后台标签页（pageId=${pageId}），稍后直接发送 \`/web-gemini fetch ${pageId}\` 即可一键把写完的正文拉回当前对话并归档。`,
+      reason: `网页版 ${actualLabel} 思考时间超过预期（已守候 ${Math.round((Date.now() - startedAt) / 1000)} 秒仍未完全结束）。已为你保留 BrowserOS neo 后台标签页（pageId=${pageId}），稍后直接发送 \`/web fetch ${pageId}\` 即可一键把写完的正文拉回当前对话并归档。`,
       pageId,
       url: finalUrl,
       resultFile: packResult?.resultFile || ""
@@ -1705,8 +2462,8 @@ export async function* executeWebGeminiDirect({
     return;
   }
 
-  // Step 5: Close temporary tab cleanly when keepHistory is false
-  if (!state?.keepHistory && pageId != null) {
+  // Step 5: Close temporary tab cleanly when effectiveKeepHistory is false
+  if (!effectiveKeepHistory && pageId != null) {
     try {
       await client.runScript(buildClosePageRunCode(pageId), { timeout: 10_000, signal });
     } catch {
@@ -1715,32 +2472,45 @@ export async function* executeWebGeminiDirect({
   }
 
   const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+  const verdict = roleId === "review" || /\bVERDICT\s*[:：]/i.test(finalBody)
+    ? extractReviewVerdict(finalBody)
+    : "UNKNOWN";
+  const savedUrl = effectiveKeepHistory ? (finalUrl || resolvedContinueUrl) : "";
   const resultFile = archiveWebGeminiResult({
     resultFile: packResult?.resultFile || "",
+    bundleFile: packResult?.bundlePath || "",
     cwd,
     title: path.basename(cwd || "") || promptText.slice(0, 16),
     promptText,
     body: finalBody,
+    role: roleId,
+    verdict,
+    sessionId,
     actualModel: actualLabel,
     actualThinking: thinkingLabel,
     webSearch: Boolean(state?.webSearch),
-    keepHistory: Boolean(state?.keepHistory),
-    url: state?.keepHistory ? finalUrl : "",
+    keepHistory: effectiveKeepHistory,
+    url: savedUrl,
     elapsedSec,
     packStats: packResult?.stats || null
   });
+  const latestIndexFile = resultFile ? resolveLatestIndexPath(cwd) : "";
 
   yield {
     kind: "progress",
-    text: `✅ 网页版 ${actualLabel} 已完成输出（共 ${finalBody.length} 字 · 耗时 ${elapsedSec} 秒）${resultFile ? "，已自动归档至本地" : ""}。\n`
+    text: `✅ 网页版 ${actualLabel} 已完成输出（共 ${finalBody.length} 字 · 耗时 ${elapsedSec} 秒${verdict !== "UNKNOWN" ? ` · 判定 ${verdict}` : ""}）${resultFile ? "，已自动归档至本地" : ""}。\n`
   };
 
   yield {
     kind: "done",
     body: finalBody,
+    role: roleId,
+    verdict,
     actualLabel,
-    url: state?.keepHistory ? finalUrl : "",
+    url: savedUrl,
     resultFile,
+    bundleFile: packResult?.bundlePath || "",
+    latestIndexFile,
     elapsedSec,
     packStats: packResult?.stats || null
   };
