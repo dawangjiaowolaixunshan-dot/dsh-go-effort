@@ -3,7 +3,18 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { executeWebGeminiDirect, fetchWebGeminiPage } from "./web-gemini-runner.js";
+import {
+  WEB_GEMINI_ROLES,
+  normalizeWebGeminiRole,
+  getWebGeminiRoleInfo,
+  isValidGeminiAppUrl,
+  readLatestIndex,
+  redactSecrets,
+  executeWebGeminiDirect,
+  fetchWebGeminiPage
+} from "./web-gemini-runner.js";
+
+export { WEB_GEMINI_ROLES, normalizeWebGeminiRole, getWebGeminiRoleInfo };
 
 export const OUTSOURCE_API_PATH = "/api/dsh-go-effort/outsource";
 export const OUTSOURCE_PENDING_SESSION = "__pending__";
@@ -54,13 +65,27 @@ const THINKING_ALIASES = new Map([
   ["高", "high"]
 ]);
 
-// Backward-compatible legacy preset aliases so older cached clients never get rejected
-const LEGACY_PRESET_MAP = new Map([
-  ["review", { enabled: true, model: "carbon", thinking: "high", webSearch: false }],
-  ["research", { enabled: true, model: "neon", thinking: "medium", webSearch: true }],
-  ["summary", { enabled: true, model: "neon", thinking: "medium", webSearch: false }],
-  ["plan", { enabled: true, model: "carbon", thinking: "high", webSearch: false }],
+// Workflow presets & backward-compatible legacy preset aliases
+const PRESET_MAP = new Map([
+  ["review", { enabled: true, role: "review", model: "carbon", thinking: "high", webSearch: false, attachProject: true, onceOnly: true }],
+  ["research", { enabled: true, role: "research", model: "neon", thinking: "medium", webSearch: true, attachProject: false, onceOnly: true }],
+  ["summary", { enabled: true, role: "none", model: "neon", thinking: "medium", webSearch: false }],
+  ["plan", { enabled: true, role: "plan", model: "carbon", thinking: "high", webSearch: false, attachProject: true, onceOnly: true }],
+  ["free", { enabled: true, role: "none" }],
+  ["chat", { enabled: true, role: "none" }],
   ["custom", { enabled: true }]
+]);
+
+const COMBO_SHORTHANDS = new Map([
+  ["ch", { enabled: true, model: "carbon", thinking: "high" }],
+  ["cm", { enabled: true, model: "carbon", thinking: "medium" }],
+  ["cl", { enabled: true, model: "carbon", thinking: "low" }],
+  ["nh", { enabled: true, model: "neon", thinking: "high" }],
+  ["nm", { enabled: true, model: "neon", thinking: "medium" }],
+  ["nl", { enabled: true, model: "neon", thinking: "low" }],
+  ["hh", { enabled: true, model: "hydrogen", thinking: "high" }],
+  ["hm", { enabled: true, model: "hydrogen", thinking: "medium" }],
+  ["hl", { enabled: true, model: "hydrogen", thinking: "low" }]
 ]);
 
 export function normalizeWebGeminiModel(raw) {
@@ -85,10 +110,21 @@ export function formatOutsourceShortBadge(state) {
   if (!state || !state.enabled) return "反重力池";
   const m = getWebGeminiModelInfo(state.model);
   const t = getWebGeminiThinkingInfo(state.thinking);
+  const roleId = normalizeWebGeminiRole(state.role) || "none";
+  if (roleId !== "none") {
+    const r = getWebGeminiRoleInfo(roleId);
+    const parts = ["网页", r.label, m.shortName];
+    if (m.id !== "auto") parts.push(t.label);
+    if (state.webSearch) parts.push("联网");
+    if (state.attachProject) parts.push("带项目");
+    if (state.continueChat) parts.push("续聊");
+    return parts.join(" · ");
+  }
   const parts = ["网页免费", m.shortName];
   if (m.id !== "auto") parts.push(t.label);
   if (state.webSearch) parts.push("联网");
   if (state.attachProject) parts.push("带项目");
+  if (state.continueChat) parts.push("续聊");
   return parts.join(" · ");
 }
 
@@ -149,6 +185,8 @@ export function createOutsourceStore(options = {}) {
 
   let cachedProbe = null;
   const lastPendingPages = new Map();
+  const lastArtifacts = new Map();
+  const sessionCwds = new Map();
 
   function rememberPendingPage(sessionId, info) {
     const key = normalizeSessionKey(sessionId);
@@ -163,15 +201,75 @@ export function createOutsourceStore(options = {}) {
     return lastPendingPages.get(key) ?? lastPendingPages.get(OUTSOURCE_PENDING_SESSION) ?? null;
   }
 
+  function setSessionCwd(sessionId, cwd) {
+    const key = normalizeSessionKey(sessionId);
+    const clean = String(cwd ?? "").trim();
+    if (clean) sessionCwds.set(key, clean);
+  }
+
+  function getSessionCwd(sessionId) {
+    const key = normalizeSessionKey(sessionId);
+    return sessionCwds.get(key) || lastArtifacts.get(key)?.cwd || "";
+  }
+
+  function setLastArtifact(sessionId, artifact) {
+    if (!artifact || !artifact.resultFile) return null;
+    const key = normalizeSessionKey(sessionId);
+    const entry = {
+      role: normalizeWebGeminiRole(artifact.role) || "none",
+      resultFile: String(artifact.resultFile || "").trim(),
+      bundleFile: String(artifact.bundleFile || "").trim(),
+      actualLabel: String(artifact.actualLabel || "").trim(),
+      verdict: String(artifact.verdict || "UNKNOWN"),
+      charCount: Number(artifact.charCount || 0),
+      url: String(artifact.url || "").trim(),
+      cwd: String(artifact.cwd || "").trim(),
+      createdAt: artifact.createdAt || new Date(nowFn()).toISOString(),
+      deliveredToAgy: Boolean(artifact.deliveredToAgy)
+    };
+    lastArtifacts.set(key, entry);
+    if (key !== OUTSOURCE_PENDING_SESSION) {
+      lastArtifacts.set(OUTSOURCE_PENDING_SESSION, entry);
+    }
+    if (entry.cwd) setSessionCwd(key, entry.cwd);
+    if (isValidGeminiAppUrl(entry.url)) {
+      const cur = sessions.get(key);
+      if (cur) {
+        sessions.set(key, { ...cur, lastChatUrl: entry.url });
+      } else {
+        sessions.set(key, { ...defaultState(), lastChatUrl: entry.url, updatedAt: nowFn() });
+      }
+    }
+    return { ...entry };
+  }
+
+  function getLastArtifact(sessionId) {
+    const key = normalizeSessionKey(sessionId);
+    const entry = lastArtifacts.get(key);
+    return entry ? { ...entry } : null;
+  }
+
+  function consumePendingDeliveryNote(sessionId) {
+    const key = normalizeSessionKey(sessionId);
+    const entry = lastArtifacts.get(key);
+    if (!entry || entry.deliveredToAgy) return null;
+    if (!entry.resultFile || !fs.existsSync(entry.resultFile)) return null;
+    entry.deliveredToAgy = true;
+    return { ...entry };
+  }
+
   function defaultState() {
     return {
       enabled: false,
+      role: "none",
       model: "neon",
       thinking: "medium",
       webSearch: false,
       onceOnly: true,
       keepHistory: false,
       attachProject: false,
+      continueChat: false,
+      lastChatUrl: "",
       updatedAt: 0,
       lastTriggeredAt: 0
     };
@@ -209,6 +307,11 @@ export function createOutsourceStore(options = {}) {
     if (patch.enabled !== undefined) {
       next.enabled = Boolean(patch.enabled);
     }
+    if (patch.role !== undefined) {
+      const r = normalizeWebGeminiRole(patch.role);
+      if (!r) throw new Error(`不支持的工作流角色：${patch.role}`);
+      next.role = r;
+    }
     if (patch.model !== undefined) {
       const m = normalizeWebGeminiModel(patch.model);
       if (!m) throw new Error(`不支持的网页模型：${patch.model}`);
@@ -231,6 +334,16 @@ export function createOutsourceStore(options = {}) {
     if (patch.attachProject !== undefined) {
       next.attachProject = Boolean(patch.attachProject);
     }
+    if (patch.continueChat !== undefined) {
+      next.continueChat = Boolean(patch.continueChat);
+    }
+    if (patch.lastChatUrl !== undefined) {
+      const rawUrl = String(patch.lastChatUrl ?? "").trim();
+      if (rawUrl && !isValidGeminiAppUrl(rawUrl)) {
+        throw new Error(`非法的 Gemini 网页链接：${rawUrl}`);
+      }
+      next.lastChatUrl = rawUrl;
+    }
 
     next.updatedAt = nowFn();
     sessions.set(key, next);
@@ -245,14 +358,19 @@ export function createOutsourceStore(options = {}) {
     if (!eff || !eff.enabled) return null;
     const triggeredAt = nowFn();
     const key = normalizeSessionKey(sessionId);
+    const roleId = normalizeWebGeminiRole(eff.role) || "none";
     const consumedState = {
       enabled: true,
+      role: roleId,
+      roleInfo: getWebGeminiRoleInfo(roleId),
       model: eff.model,
       thinking: eff.thinking,
       webSearch: eff.webSearch,
       onceOnly: eff.onceOnly,
       keepHistory: eff.keepHistory,
       attachProject: Boolean(eff.attachProject),
+      continueChat: Boolean(eff.continueChat),
+      lastChatUrl: String(eff.lastChatUrl || ""),
       modelInfo: getWebGeminiModelInfo(eff.model),
       thinkingInfo: getWebGeminiThinkingInfo(eff.thinking),
       triggeredAt
@@ -260,12 +378,15 @@ export function createOutsourceStore(options = {}) {
 
     const nextStored = {
       enabled: !eff.onceOnly,
+      role: roleId,
       model: eff.model,
       thinking: eff.thinking,
       webSearch: eff.webSearch,
       onceOnly: eff.onceOnly,
       keepHistory: eff.keepHistory,
       attachProject: Boolean(eff.attachProject),
+      continueChat: Boolean(eff.continueChat),
+      lastChatUrl: String(eff.lastChatUrl || ""),
       updatedAt: triggeredAt,
       lastTriggeredAt: triggeredAt
     };
@@ -305,7 +426,12 @@ export function createOutsourceStore(options = {}) {
     consumeForTurn,
     probeBrowser,
     rememberPendingPage,
-    getLastPendingPage
+    getLastPendingPage,
+    setSessionCwd,
+    getSessionCwd,
+    setLastArtifact,
+    getLastArtifact,
+    consumePendingDeliveryNote
   };
 }
 
@@ -508,10 +634,82 @@ function resolveSessionCwd(payload, ctx, sessionId) {
   return "";
 }
 
+export function extractRecentTestSummary(messages, maxChars = 4000) {
+  if (!Array.isArray(messages) || messages.length === 0) return "";
+  const snippets = [];
+  const start = Math.max(0, messages.length - 16);
+  for (let i = messages.length - 1; i >= start; i--) {
+    const m = messages[i];
+    if (!m) continue;
+    if (m.role === "tool") {
+      const t = extractMessageText(m);
+      if (t) snippets.unshift(t);
+    } else if (Array.isArray(m.content)) {
+      for (const b of m.content) {
+        if (!b || typeof b !== "object") continue;
+        if (b.type === "tool-result" || b.type === "tool_result" || b.type === "command-output") {
+          const raw = typeof b.output === "string"
+            ? b.output
+            : (typeof b.text === "string" ? b.text : (typeof b.content === "string" ? b.content : ""));
+          if (raw && raw.trim()) snippets.unshift(raw.trim());
+        }
+      }
+    }
+    if (snippets.length >= 3) break;
+  }
+  if (snippets.length === 0) return "";
+  const joined = redactSecrets(snippets.join("\n\n---\n\n")).text.trim();
+  if (joined.length <= maxChars) return joined;
+  return `...（测试输出前部已略过）\n${joined.slice(joined.length - maxChars)}`;
+}
+
+function injectHandoverNoteToMessages(messages, note) {
+  if (!Array.isArray(messages) || !note) return messages;
+  let targetIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (isRealUserMessage(messages[i])) {
+      targetIdx = i;
+      break;
+    }
+  }
+  if (targetIdx === -1) return messages;
+  const target = messages[targetIdx];
+  const next = messages.slice();
+  if (typeof target.content === "string") {
+    next[targetIdx] = { ...target, content: `${note}\n\n${target.content}` };
+    return next;
+  }
+  if (Array.isArray(target.content)) {
+    const blocks = target.content.slice();
+    const textIdx = blocks.findIndex((b) => b && (b.type === "text" || typeof b.text === "string"));
+    if (textIdx >= 0) {
+      blocks[textIdx] = { ...blocks[textIdx], text: `${note}\n\n${blocks[textIdx].text || ""}` };
+    } else {
+      blocks.unshift({ type: "text", text: note });
+    }
+    next[targetIdx] = { ...target, content: blocks };
+    return next;
+  }
+  return messages;
+}
+
+function buildHandoverNoteText(artifact) {
+  const roleInfo = getWebGeminiRoleInfo(artifact.role);
+  const verdictStr = artifact.verdict && artifact.verdict !== "UNKNOWN" ? artifact.verdict : "无";
+  const charText = artifact.charCount > 0 ? `（约 ${artifact.charCount} 字）` : "";
+  return [
+    `【网页双子星交接便签】上一轮已完成「${roleInfo.name}」（${artifact.actualLabel || "网页双子星"}），结论：${verdictStr}，成品已落盘：${artifact.resultFile}${charText}。`,
+    `为节省上下文此处未附全文，如本轮需要请直接用文件读取工具按需查阅。`
+  ].join("\n");
+}
+
 /**
- * Stage 1 hook (`agent/pre-step`): on step === 1 with real user input, consume
- * Web Gemini free pool state and enqueue an exact direct-execution ticket.
- * Never injects synthetic `<system-reminder>` messages that dsh-agy-link strips.
+ * Stage 1 hook (`agent/pre-step`):
+ * - When Web Gemini free pool is enabled on step === 1 with real user input: consume
+ *   state and enqueue a direct-execution ticket.
+ * - When falling back to AGY on step === 1 and an undelivered Web Gemini artifact exists:
+ *   attach a minimal 2-line path handover note into the current user message (never full body,
+ *   never synthetic `<system-reminder>` messages that dsh-agy-link strips).
  */
 export function installOutsourcePreStepHook(ctx, store, writeLog = () => {}, directQueue = null) {
   if (!ctx || typeof ctx.on !== "function") return () => {};
@@ -535,17 +733,37 @@ export function installOutsourcePreStepHook(ctx, store, writeLog = () => {}, dir
       payload?.sessionId ??
       ""
     ).trim();
+    const cwd = resolveSessionCwd(payload, ctx, sessionId);
+    if (cwd) store.setSessionCwd?.(sessionId, cwd);
 
     const consumed = store.consumeForTurn(sessionId);
-    if (!consumed) return decision;
+    if (!consumed) {
+      const pendingArtifact = store.consumePendingDeliveryNote?.(sessionId);
+      if (pendingArtifact) {
+        const note = buildHandoverNoteText(pendingArtifact);
+        const updatedMessages = injectHandoverNoteToMessages(incoming, note);
+        writeLog("web-gemini handover note injected for AGY turn", {
+          sessionId: sessionId || "(pending)",
+          role: pendingArtifact.role,
+          verdict: pendingArtifact.verdict,
+          resultFile: pendingArtifact.resultFile
+        });
+        return {
+          ...decision,
+          kind: decision.kind || "accept",
+          messages: updatedMessages
+        };
+      }
+      return decision;
+    }
 
     const lastUserMsg = findLastRealUserMessage(incoming);
     const userText = extractMessageText(lastUserMsg);
     const userMessageId = String(lastUserMsg?.id ?? "").trim();
-    const cwd = resolveSessionCwd(payload, ctx, sessionId);
     const imageFiles = extractImagePathsFromMessage(lastUserMsg, ctx);
     const allHistoryMsgs = Array.isArray(payload?.messages) ? payload.messages : [];
     const historyContext = buildCompactHistoryContext(allHistoryMsgs, userMessageId);
+    const testSummary = consumed.role === "review" ? extractRecentTestSummary(allHistoryMsgs) : "";
 
     const ticket = queue.enqueue({
       sessionId,
@@ -554,6 +772,7 @@ export function installOutsourcePreStepHook(ctx, store, writeLog = () => {}, dir
       cwd,
       imageFiles,
       historyContext,
+      testSummary,
       consumed
     });
 
@@ -562,12 +781,14 @@ export function installOutsourcePreStepHook(ctx, store, writeLog = () => {}, dir
       sessionId: sessionId || "(pending)",
       userMessageId: userMessageId || "(none)",
       cwd: cwd || "(none)",
+      role: consumed.role,
       model: consumed.model,
       thinking: consumed.thinking,
       webSearch: consumed.webSearch,
       attachProject: consumed.attachProject,
       onceOnly: consumed.onceOnly,
-      keepHistory: consumed.keepHistory
+      keepHistory: consumed.keepHistory,
+      continueChat: consumed.continueChat
     });
 
     return decision;
@@ -625,6 +846,8 @@ export async function* streamDirectWebGeminiTurn(ticket, llmOptions, deps = {}) 
       historyContext,
       cwd: ticket.cwd,
       state: ticket.consumed,
+      sessionId: ticket.sessionId || llmOptions?.sessionId || "",
+      testSummary: ticket.testSummary || "",
       imageFiles: ticket.imageFiles || [],
       mcpConfigPath: deps.mcpConfigPath,
       serverUrl: deps.serverUrl,
@@ -642,8 +865,23 @@ export async function* streamDirectWebGeminiTurn(ticket, llmOptions, deps = {}) 
         yield { type: "reasoning-delta", index: blockIdx, text: ev.text };
       } else if (ev.kind === "done") {
         completedOk = true;
+        const roleId = normalizeWebGeminiRole(ev.role || ticket.consumed?.role) || "none";
+        const roleInfo = getWebGeminiRoleInfo(roleId);
+        const verdict = ev.verdict || "UNKNOWN";
+        deps.store?.setLastArtifact?.(ticket.sessionId, {
+          role: roleId,
+          resultFile: ev.resultFile || "",
+          bundleFile: ev.bundleFile || "",
+          actualLabel: ev.actualLabel || "",
+          verdict,
+          charCount: String(ev.body || "").length,
+          url: ev.url || "",
+          cwd: ticket.cwd || ""
+        });
         const footerParts = [
           `🌐 以上由 **Gemini 网页免费池（${ev.actualLabel}）** 后台直通完成`,
+          ...(roleId !== "none" ? [`角色：${roleInfo.label}`] : []),
+          ...(verdict && verdict !== "UNKNOWN" ? [`判定：**VERDICT: ${verdict}**`] : []),
           `耗时 ${ev.elapsedSec} 秒`,
           `反重力额度消耗：**0**`
         ];
@@ -653,10 +891,21 @@ export async function* streamDirectWebGeminiTurn(ticket, llmOptions, deps = {}) 
         const extraLines = [];
         if (ev.resultFile) {
           const base = path.basename(ev.resultFile);
-          extraLines.push(`> 成品归档：[${base}](<file://${ev.resultFile}>)`);
+          extraLines.push(`> 成品归档：[${base}](<file://${ev.resultFile}>)（\`LATEST.json\` 已同步更新）`);
         }
         if (ev.url) {
           extraLines.push(`> 网页记录：${ev.url}`);
+        }
+        if (roleId === "plan") {
+          extraLines.push(`> 下一步：切回反重力池（\`/web off\`）即可按此方案继续本地实施。`);
+        } else if (roleId === "review") {
+          extraLines.push(
+            verdict === "BLOCK"
+              ? `> 下一步：切回反重力修复以上缺陷后，可用 \`/web review\` 复核。`
+              : `> 下一步：复核已完成，可切回反重力收尾或进入下一阶段。`
+          );
+        } else if (roleId === "research") {
+          extraLines.push(`> 下一步：可开启「续聊原网页」继续深挖，或切回反重力落地。`);
         }
         finalOutput = [
           ev.body,
@@ -809,68 +1058,131 @@ function readJsonBody(req, maxBytes = 64 * 1024) {
   });
 }
 
-function buildApiPayload(sessionId, state, browser) {
+function compactLatestRecord(rec) {
+  if (!rec || typeof rec !== "object") return null;
+  return {
+    role: rec.role || "none",
+    title: rec.title || "",
+    verdict: rec.verdict || "UNKNOWN",
+    resultFile: rec.resultFile || "",
+    url: rec.url || "",
+    actualLabel: rec.actualLabel || "",
+    charCount: Number(rec.charCount || 0),
+    createdAt: rec.createdAt || ""
+  };
+}
+
+function buildLatestSummaryForApi(cwd) {
+  if (!cwd) return null;
+  const idx = readLatestIndex(cwd);
+  if (!idx || !idx.latest) return null;
+  return {
+    updatedAt: idx.updatedAt || "",
+    lastChatUrl: idx.lastChatUrl || "",
+    latest: compactLatestRecord(idx.latest),
+    byRole: {
+      research: compactLatestRecord(idx.byRole?.research),
+      plan: compactLatestRecord(idx.byRole?.plan),
+      review: compactLatestRecord(idx.byRole?.review),
+      none: compactLatestRecord(idx.byRole?.none)
+    }
+  };
+}
+
+function buildApiPayload(sessionId, state, browser, latestSummary = null) {
   return {
     ok: true,
-    version: "0.6.0",
+    version: "0.7.0",
     directMode: true,
     sessionId: sessionId || "",
     state: {
       enabled: Boolean(state.enabled),
+      role: normalizeWebGeminiRole(state.role) || "none",
       model: state.model,
       thinking: state.thinking,
       webSearch: Boolean(state.webSearch),
       onceOnly: Boolean(state.onceOnly),
       keepHistory: Boolean(state.keepHistory),
       attachProject: Boolean(state.attachProject),
+      continueChat: Boolean(state.continueChat),
+      lastChatUrl: String(state.lastChatUrl || ""),
       updatedAt: state.updatedAt || 0,
       lastTriggeredAt: state.lastTriggeredAt || 0
     },
     badge: formatOutsourceShortBadge(state),
+    roles: WEB_GEMINI_ROLES,
     models: WEB_GEMINI_MODELS,
     thinkingLevels: WEB_GEMINI_THINKING_LEVELS,
-    browser
+    browser,
+    latest: latestSummary
   };
 }
 
-export async function handleOutsourceHttpRequest(req, res, store, writeLog = () => {}) {
+export async function handleOutsourceHttpRequest(req, res, store, writeLog = () => {}, extra = {}) {
   try {
     const method = String(req.method || "GET").toUpperCase();
     const parsedUrl = new URL(req.url || OUTSOURCE_API_PATH, "http://127.0.0.1");
 
+    const resolveCwd = (sessionId, explicitCwd = "") => {
+      const c = String(explicitCwd || "").trim();
+      if (c) return c;
+      const fromStore = store.getSessionCwd?.(sessionId) || "";
+      if (fromStore) return fromStore;
+      if (typeof extra.resolveCwdFn === "function") {
+        try {
+          const r = extra.resolveCwdFn(sessionId);
+          if (r) return r;
+        } catch {}
+      }
+      return store.getLastArtifact?.(sessionId)?.cwd || "";
+    };
+
     if (method === "GET") {
       const sessionId = parsedUrl.searchParams.get("sessionId") || "";
       const refresh = parsedUrl.searchParams.get("refresh") === "1" || parsedUrl.searchParams.get("refresh") === "true";
+      const explicitCwd = parsedUrl.searchParams.get("cwd") || "";
+      const resolvedCwd = resolveCwd(sessionId, explicitCwd);
+      if (explicitCwd && sessionId) store.setSessionCwd?.(sessionId, explicitCwd);
       const state = store.getEffective(sessionId);
       const browser = await store.probeBrowser(refresh);
-      return sendJson(res, 200, buildApiPayload(sessionId, state, browser));
+      const latestSummary = buildLatestSummaryForApi(resolvedCwd);
+      return sendJson(res, 200, buildApiPayload(sessionId, state, browser, latestSummary));
     }
 
     if (method === "POST") {
       const body = await readJsonBody(req);
       const sessionId = String(body?.sessionId ?? parsedUrl.searchParams.get("sessionId") ?? "").trim();
+      const explicitCwd = String(body?.cwd ?? parsedUrl.searchParams.get("cwd") ?? "").trim();
+      if (explicitCwd && sessionId) store.setSessionCwd?.(sessionId, explicitCwd);
       const patch = {};
       if (body?.enabled !== undefined) patch.enabled = body.enabled;
+      if (body?.role !== undefined) patch.role = body.role;
       if (body?.model !== undefined) patch.model = body.model;
       if (body?.thinking !== undefined) patch.thinking = body.thinking;
       if (body?.webSearch !== undefined) patch.webSearch = body.webSearch;
       if (body?.onceOnly !== undefined) patch.onceOnly = body.onceOnly;
       if (body?.keepHistory !== undefined) patch.keepHistory = body.keepHistory;
       if (body?.attachProject !== undefined) patch.attachProject = body.attachProject;
+      if (body?.continueChat !== undefined) patch.continueChat = body.continueChat;
+      if (body?.lastChatUrl !== undefined) patch.lastChatUrl = body.lastChatUrl;
 
       const updated = store.update(sessionId, patch);
       const browser = await store.probeBrowser(Boolean(body?.refresh));
+      const resolvedCwd = resolveCwd(sessionId, explicitCwd);
+      const latestSummary = buildLatestSummaryForApi(resolvedCwd);
       writeLog("outsource state updated via HTTP", {
         sessionId: sessionId || OUTSOURCE_PENDING_SESSION,
         enabled: updated.enabled,
+        role: updated.role,
         model: updated.model,
         thinking: updated.thinking,
         webSearch: updated.webSearch,
         attachProject: updated.attachProject,
         onceOnly: updated.onceOnly,
-        keepHistory: updated.keepHistory
+        keepHistory: updated.keepHistory,
+        continueChat: updated.continueChat
       });
-      return sendJson(res, 200, buildApiPayload(sessionId, updated, browser));
+      return sendJson(res, 200, buildApiPayload(sessionId, updated, browser, latestSummary));
     }
 
     return sendJson(res, 405, { ok: false, error: `Method ${method} not allowed` });
@@ -882,42 +1194,89 @@ export async function handleOutsourceHttpRequest(req, res, store, writeLog = () 
 
 function parseBoolFlag(val) {
   const s = String(val ?? "").trim().toLowerCase();
-  return s === "1" || s === "true" || s === "on" || s === "yes";
+  return s === "1" || s === "true" || s === "on" || s === "yes" || s === "开" || s === "是";
 }
 
-function formatStatusReply(st, browser) {
+function isBoolToken(val) {
+  const s = String(val ?? "").trim().toLowerCase();
+  return s === "1" || s === "0" || s === "true" || s === "false" || s === "on" || s === "off" || s === "yes" || s === "no";
+}
+
+function formatStatusReply(st, browser, latestIdx = null) {
   const m = getWebGeminiModelInfo(st.model);
   const t = getWebGeminiThinkingInfo(st.thinking);
+  const roleId = normalizeWebGeminiRole(st.role) || "none";
+  const r = getWebGeminiRoleInfo(roleId);
   const channelText = st.enabled
-    ? `**Gemini 网页免费池 · 真直通（0 消耗反重力）**（\`${m.name}\`${m.id === "auto" ? "" : ` · 思考：${t.label}`}${st.webSearch ? " · 联网" : ""}${st.attachProject ? " · 附带本项目" : ""}）`
+    ? `**Gemini 网页免费池 · 真直通（0 消耗反重力）**（\`${m.name}\`${m.id === "auto" ? "" : ` · 思考：${t.label}`}${roleId !== "none" ? ` · 角色：${r.label}` : ""}${st.webSearch ? " · 联网" : ""}${st.attachProject ? " · 附带本项目" : ""}${st.continueChat ? " · 续聊原网页" : ""}）`
     : `**反重力模型池**（默认主模型）`;
+  const continueUrlHint = st.lastChatUrl || latestIdx?.lastChatUrl || "";
+  const continueLine = st.continueChat
+    ? (continueUrlHint ? `\n- 原网页续聊目标：${continueUrlHint}` : `\n- 原网页续聊：已开启（当前尚无历史链接，发送时将自动降级为新开对话）`)
+    : "";
   const tag = `[wg:v=6;enabled=${st.enabled ? 1 : 0};model=${st.model};thinking=${st.thinking};search=${st.webSearch ? 1 : 0};once=${st.onceOnly ? 1 : 0};keep=${st.keepHistory ? 1 : 0};proj=${st.attachProject ? 1 : 0};conn=${browser.connected ? 1 : 0}]`;
   return [
     `### 双池切换状态`,
     `- 当前通道：${channelText}`,
     `- 专属浏览器（BrowserOS neo）：${browser.connected ? `🟢 已连接（${browser.host}:${browser.port}）` : `⚪ 未连接（${browser.host}:${browser.port}）`}`,
-    `- 开关：${st.onceOnly ? "仅本次生效" : "持续生效"} · ${st.keepHistory ? "保留网页记录" : "无痕临时对话"} · ${st.attachProject ? "附带当前项目" : "项目按需自动附带"}`,
+    `- 开关：角色=${r.label} · ${st.onceOnly ? "仅本次生效" : "持续生效"} · ${st.keepHistory ? "保留网页记录" : "无痕临时对话"} · ${st.attachProject ? "附带当前项目" : "项目按需自动附带"} · 续聊=${st.continueChat ? "开启" : "关闭"}${continueLine}`,
     `<!-- ${tag} -->`
   ].join("\n");
+}
+
+function formatLatestReply(cwd) {
+  const idx = readLatestIndex(cwd);
+  if (!idx || !idx.latest) {
+    return {
+      kind: "success",
+      text: `当前目录（\`${cwd || "(未指定)"}\`）暂未生成 \`双子星外包成果/LATEST.json\` 记录。请先用网页双子星完成至少一次任务。`
+    };
+  }
+  const lines = [
+    `### 双子星跨线程最新成果索引（\`LATEST.json\`）`,
+    `- 更新时间：${idx.updatedAt || "未知"}`,
+    ...(idx.lastChatUrl ? [`- 可续聊网页链接：${idx.lastChatUrl}`] : []),
+    ""
+  ];
+  const entries = [
+    ["最新完成", idx.latest],
+    ["最近规划 (plan)", idx.byRole?.plan],
+    ["最近复核 (review)", idx.byRole?.review],
+    ["最近调研 (research)", idx.byRole?.research]
+  ];
+  for (const [label, item] of entries) {
+    if (!item || !item.resultFile) continue;
+    const verdictStr = item.verdict && item.verdict !== "UNKNOWN" ? ` · 判定：**${item.verdict}**` : "";
+    const urlStr = item.url ? ` · [网页链接](${item.url})` : "";
+    lines.push(`- **${label}**：[${path.basename(item.resultFile)}](<file://${item.resultFile}>)（${item.actualLabel || "网页双子星"}${verdictStr} · ${item.charCount || 0} 字${urlStr}）`);
+    lines.push(`  - 路径：\`${item.resultFile}\``);
+  }
+  return { kind: "success", text: lines.join("\n") };
 }
 
 export async function handleWebGeminiCommand(rawInput, sessionId, store, writeLog = () => {}, extra = {}) {
   const input = String(rawInput ?? "").trim();
   const tokens = input ? input.split(/\s+/).filter(Boolean) : [];
   const first = (tokens[0] || "").toLowerCase();
+  const resolvedCwd = extra.cwd || store.getSessionCwd?.(sessionId) || "";
+  if (extra.cwd && sessionId) store.setSessionCwd?.(sessionId, extra.cwd);
+
+  if (first === "latest" || first === "最新" || first === "交接") {
+    return formatLatestReply(resolvedCwd);
+  }
 
   if (first === "fetch" || first === "pull" || first === "抓回" || first === "补抓") {
     const saved = store.getLastPendingPage?.(sessionId) ?? null;
     const rawPage = tokens[1] || (saved?.pageId ? String(saved.pageId) : "");
     const pageId = Number(rawPage);
     if (!Number.isFinite(pageId) || pageId <= 0) {
-      return { kind: "error", text: "请提供要补抓的标签页编号，例如 `/web-gemini fetch 184`。" };
+      return { kind: "error", text: "请提供要补抓的标签页编号，例如 `/web fetch 184`。" };
     }
     const fetchFn = typeof extra.fetchPageFn === "function" ? extra.fetchPageFn : fetchWebGeminiPage;
     try {
       const res = await fetchFn({
         pageId,
-        cwd: extra.cwd || saved?.cwd || "",
+        cwd: resolvedCwd || saved?.cwd || "",
         resultFile: saved?.resultFile || "",
         mcpConfigPath: store?.mcpConfigPath
       });
@@ -927,7 +1286,7 @@ export async function handleWebGeminiCommand(rawInput, sessionId, store, writeLo
       if (!res.done) {
         return {
           kind: "success",
-          text: `⏳ 后台标签页 \`pageId=${pageId}\` 仍在思考/输出中（当前约 ${res.partialLen || 0} 字），请稍后再发 \`/web-gemini fetch ${pageId}\`。`
+          text: `⏳ 后台标签页 \`pageId=${pageId}\` 仍在思考/输出中（当前约 ${res.partialLen || 0} 字），请稍后再发 \`/web fetch ${pageId}\`。`
         };
       }
       const footer = [
@@ -948,15 +1307,19 @@ export async function handleWebGeminiCommand(rawInput, sessionId, store, writeLo
     const force = first === "probe";
     const st = store.getEffective(sessionId);
     const browser = await store.probeBrowser(force);
-    return { kind: "success", text: formatStatusReply(st, browser) };
+    const latestIdx = resolvedCwd ? readLatestIndex(resolvedCwd) : null;
+    return { kind: "success", text: formatStatusReply(st, browser, latestIdx) };
   }
 
   const patch = {};
   let hasChange = false;
   let explicitEnabled = false;
 
-  for (const tok of tokens) {
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
     const lower = tok.toLowerCase();
+    const nextTok = tokens[i + 1];
+
     if (lower === "off" || lower === "close" || lower === "agy" || lower === "antigravity" || lower === "关闭" || lower === "反重力") {
       patch.enabled = false;
       explicitEnabled = true;
@@ -969,9 +1332,50 @@ export async function handleWebGeminiCommand(rawInput, sessionId, store, writeLo
       hasChange = true;
       continue;
     }
-    if (LEGACY_PRESET_MAP.has(lower)) {
-      Object.assign(patch, LEGACY_PRESET_MAP.get(lower));
+    if (PRESET_MAP.has(lower)) {
+      Object.assign(patch, PRESET_MAP.get(lower));
       explicitEnabled = true;
+      hasChange = true;
+      continue;
+    }
+    if (COMBO_SHORTHANDS.has(lower)) {
+      Object.assign(patch, COMBO_SHORTHANDS.get(lower));
+      explicitEnabled = true;
+      hasChange = true;
+      continue;
+    }
+    if (lower === "continue" || lower === "续聊") {
+      if (nextTok && isBoolToken(nextTok)) {
+        patch.continueChat = parseBoolFlag(nextTok);
+        i += 1;
+      } else {
+        patch.continueChat = true;
+      }
+      if (patch.continueChat) {
+        patch.keepHistory = true;
+        if (!explicitEnabled) patch.enabled = true;
+      }
+      hasChange = true;
+      continue;
+    }
+    if (lower.startsWith("continue=")) {
+      patch.continueChat = parseBoolFlag(lower.slice(9));
+      if (patch.continueChat) patch.keepHistory = true;
+      hasChange = true;
+      continue;
+    }
+    if (lower.startsWith("role=")) {
+      const r = normalizeWebGeminiRole(lower.slice(5));
+      if (!r) return { kind: "error", text: `不支持的角色：\`${tok}\`（可选：none / research / plan / review）。` };
+      patch.role = r;
+      hasChange = true;
+      continue;
+    }
+    if (lower === "role" && nextTok) {
+      const r = normalizeWebGeminiRole(nextTok);
+      if (!r) return { kind: "error", text: `不支持的角色：\`${nextTok}\`（可选：none / research / plan / review）。` };
+      patch.role = r;
+      i += 1;
       hasChange = true;
       continue;
     }
@@ -988,11 +1392,27 @@ export async function handleWebGeminiCommand(rawInput, sessionId, store, writeLo
       hasChange = true;
       continue;
     }
+    if (lower === "model" && nextTok) {
+      const m = normalizeWebGeminiModel(nextTok);
+      if (!m) return { kind: "error", text: `不支持的网页模型：\`${nextTok}\`（可选：carbon / neon / hydrogen / auto）。` };
+      patch.model = m;
+      i += 1;
+      hasChange = true;
+      continue;
+    }
     if (lower.startsWith("thinking=") || lower.startsWith("effort=")) {
       const rawT = lower.includes("thinking=") ? lower.slice(9) : lower.slice(7);
       const t = normalizeWebGeminiThinking(rawT);
       if (!t) return { kind: "error", text: `不支持的思考强度：\`${tok}\`（可选：low / medium / high）。` };
       patch.thinking = t;
+      hasChange = true;
+      continue;
+    }
+    if ((lower === "thinking" || lower === "effort") && nextTok) {
+      const t = normalizeWebGeminiThinking(nextTok);
+      if (!t) return { kind: "error", text: `不支持的思考强度：\`${nextTok}\`（可选：low / medium / high）。` };
+      patch.thinking = t;
+      i += 1;
       hasChange = true;
       continue;
     }
@@ -1002,8 +1422,20 @@ export async function handleWebGeminiCommand(rawInput, sessionId, store, writeLo
       hasChange = true;
       continue;
     }
+    if ((lower === "search" || lower === "websearch") && nextTok && isBoolToken(nextTok)) {
+      patch.webSearch = parseBoolFlag(nextTok);
+      i += 1;
+      hasChange = true;
+      continue;
+    }
     if (lower.startsWith("once=")) {
       patch.onceOnly = parseBoolFlag(lower.slice(5));
+      hasChange = true;
+      continue;
+    }
+    if (lower === "once" && nextTok && isBoolToken(nextTok)) {
+      patch.onceOnly = parseBoolFlag(nextTok);
+      i += 1;
       hasChange = true;
       continue;
     }
@@ -1012,9 +1444,21 @@ export async function handleWebGeminiCommand(rawInput, sessionId, store, writeLo
       hasChange = true;
       continue;
     }
+    if (lower === "keep" && nextTok && isBoolToken(nextTok)) {
+      patch.keepHistory = parseBoolFlag(nextTok);
+      i += 1;
+      hasChange = true;
+      continue;
+    }
     if (lower.startsWith("project=") || lower.startsWith("proj=") || lower.startsWith("attach=")) {
       const idx = lower.indexOf("=");
       patch.attachProject = parseBoolFlag(lower.slice(idx + 1));
+      hasChange = true;
+      continue;
+    }
+    if ((lower === "project" || lower === "proj" || lower === "attach") && nextTok && isBoolToken(nextTok)) {
+      patch.attachProject = parseBoolFlag(nextTok);
+      i += 1;
       hasChange = true;
       continue;
     }
@@ -1033,16 +1477,17 @@ export async function handleWebGeminiCommand(rawInput, sessionId, store, writeLo
     }
     return {
       kind: "error",
-      text: `未识别参数 \`${tok}\`。用法示例：\`/web-gemini carbon high\`、\`/web-gemini on model=carbon thinking=high search=1 proj=1 once=1 keep=0\` 或 \`/web-gemini off\`。`
+      text: `未识别参数 \`${tok}\`。用法示例：\`/web plan\`、\`/web research\`、\`/web review\`、\`/web ch\`、\`/web latest\`、\`/web continue\` 或 \`/web off\`。`
     };
   }
 
   if (!hasChange) {
-    return { kind: "error", text: "请提供切换参数，例如 `/web-gemini carbon high` 或 `/web-gemini off`。" };
+    return { kind: "error", text: "请提供切换参数，例如 `/web plan`、`/web ch` 或 `/web off`。" };
   }
 
   const updated = store.update(sessionId, patch);
   const browser = await store.probeBrowser(false);
+  const latestIdx = resolvedCwd ? readLatestIndex(resolvedCwd) : null;
   writeLog("/web-gemini updated", { sessionId: sessionId || OUTSOURCE_PENDING_SESSION, ...updated });
-  return { kind: "success", text: formatStatusReply(updated, browser) };
+  return { kind: "success", text: formatStatusReply(updated, browser, latestIdx) };
 }

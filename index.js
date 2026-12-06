@@ -6,11 +6,14 @@ import {
   OUTSOURCE_API_PATH,
   WEB_GEMINI_MODELS,
   WEB_GEMINI_THINKING_LEVELS,
+  WEB_GEMINI_ROLES,
   createOutsourceStore,
   createDirectTurnQueue,
   formatOutsourceShortBadge,
   normalizeWebGeminiModel,
   normalizeWebGeminiThinking,
+  normalizeWebGeminiRole,
+  getWebGeminiRoleInfo,
   installOutsourcePreStepHook,
   installOutsourceLlmStreamHook,
   streamDirectWebGeminiTurn,
@@ -24,11 +27,14 @@ export {
   OUTSOURCE_API_PATH,
   WEB_GEMINI_MODELS,
   WEB_GEMINI_THINKING_LEVELS,
+  WEB_GEMINI_ROLES,
   createOutsourceStore,
   createDirectTurnQueue,
   formatOutsourceShortBadge,
   normalizeWebGeminiModel,
   normalizeWebGeminiThinking,
+  normalizeWebGeminiRole,
+  getWebGeminiRoleInfo,
   installOutsourcePreStepHook,
   installOutsourceLlmStreamHook,
   streamDirectWebGeminiTurn,
@@ -926,26 +932,35 @@ export function apply(ctx, entryConfig = {}) {
       }
     });
 
+    const webGeminiHandler = async (invocation) => {
+      const sid = String(
+        invocation?.session?.id ??
+        invocation?.agent?.session?.id ??
+        invocation?.sessionId ??
+        ""
+      ).trim();
+      const cwd = String(
+        invocation?.cwd ??
+        invocation?.workspaceRoot ??
+        invocation?.session?.header?.cwd ??
+        invocation?.agent?.session?.header?.cwd ??
+        ""
+      ).trim();
+      return await handleWebGeminiCommand(invocation?.rawInput ?? invocation?.input ?? "", sid, outsourceStore, writeLog, { cwd });
+    };
+
     safeRegister({
       name: "web-gemini",
-      description: "双池真直通切换：反重力池（off）↔ Gemini 网页免费池（on|carbon|neon|hydrogen|auto，支持 thinking=low|medium|high search=1|0 proj=1|0 once=1|0 keep=1|0，彻底绕开反重力 0 消耗 AGY 额度）",
-      input: { hint: "<status|probe|off|on|carbon|neon|hydrogen|auto> [low|medium|high] [search=0|1] [proj=0|1] [once=1|0] [keep=0|1]" },
-      handler: async (invocation) => {
-        const sid = String(
-          invocation?.session?.id ??
-          invocation?.agent?.session?.id ??
-          invocation?.sessionId ??
-          ""
-        ).trim();
-        const cwd = String(
-          invocation?.cwd ??
-          invocation?.workspaceRoot ??
-          invocation?.session?.header?.cwd ??
-          invocation?.agent?.session?.header?.cwd ??
-          ""
-        ).trim();
-        return await handleWebGeminiCommand(invocation?.rawInput ?? invocation?.input ?? "", sid, outsourceStore, writeLog, { cwd });
-      }
+      description: "双池真直通切换：反重力池（off）↔ Gemini 网页免费池（plan|research|review|free|latest|continue|carbon|neon|hydrogen|auto，支持 ch/nh/search on/proj on/keep on/once off）",
+      input: { hint: "<status|latest|plan|research|review|free|continue|off|on|ch|fetch>" },
+      handler: webGeminiHandler
+    });
+
+    safeRegister({
+      name: "web",
+      description: "/web-gemini 的快捷短别名（如 /web plan、/web research、/web review、/web latest、/web continue、/web off）",
+      input: { hint: "<plan|research|review|free|latest|continue|off|ch|status|fetch>" },
+      handler: webGeminiHandler
     });
 
     safeRegister({
@@ -962,7 +977,7 @@ export function apply(ctx, entryConfig = {}) {
           kind: "success",
           text: [
             `### DSH Go 增强插件运行状态`,
-            `- 插件版本：\`0.6.0\`（LlmAdapter 基类：${runtimeState.llmAdapterLoaded ? "已继承原生基类" : "兼容模式"} · 网页免费池：真直通模式 / 0 消耗 AGY）`,
+            `- 插件版本：\`0.7.0\`（LlmAdapter 基类：${runtimeState.llmAdapterLoaded ? "已继承原生基类" : "兼容模式"} · 网页免费池：真直通模式 / 0 消耗 AGY）`,
             `- 直选分组：**${adapter.providerInfo().name}**（\`${cfg.providerId}\`），当前已展开 **${models.length}** 个思考档位项`,
             `- 源通道：${runtimeState.lastSourceProviders.map((p) => `\`${p}\``).join("、") || "（等待加载）"}`,
             `- 自动压缩软窗口：\`${cfg.autoCompactWindow > 0 ? cfg.autoCompactWindow.toLocaleString("en-US") : "跟随上游"}\` tokens`,
@@ -995,7 +1010,7 @@ export function apply(ctx, entryConfig = {}) {
         return false;
       }
     })();
-    const registeredCmds = ["/md", "/effort", "/quota", "/web-gemini", "/go-status"];
+    const registeredCmds = ["/md", "/effort", "/quota", "/web-gemini", "/web", "/go-status"];
     if (!hasCompact) {
       safeRegister({
         name: "compact",
@@ -1112,7 +1127,18 @@ export function apply(ctx, entryConfig = {}) {
       const disposeOutsourceRoute = webServer.register({
         kind: "exact",
         path: OUTSOURCE_API_PATH,
-        handler: (req, res) => void handleOutsourceHttpRequest(req, res, outsourceStore, writeLog)
+        handler: (req, res) =>
+          void handleOutsourceHttpRequest(req, res, outsourceStore, writeLog, {
+            resolveCwdFn: (sid) => {
+              if (!sid) return "";
+              try {
+                const sess = ctx.get?.("sessions")?.get?.(sid) ?? ctx.sessions?.get?.(sid);
+                return String(sess?.header?.cwd ?? sess?.cwd ?? "").trim();
+              } catch {
+                return "";
+              }
+            }
+          })
       });
       writeLog("outsource HTTP route mounted", { path: OUTSOURCE_API_PATH, port: webServer.port ?? null });
       sub.effect?.(() => () => {

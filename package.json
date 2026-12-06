@@ -1,6 +1,6 @@
 {
   "name": "dsh-go-effort",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "DSH Go & Desktop enhancement plugin: direct thinking-effort model picker, zero-AGY direct Web Gemini router via BrowserOS neo MCP, /md reader, pinned models, /effort, /web-gemini and /go-status commands.",
   "type": "module",
   "main": "./index.js",
