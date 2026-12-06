@@ -7,6 +7,9 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
+// 单测默认钉死网页通道，绝不误触本机真实的 Gemini.app；双通道用例显式传 transport 并注入 mock
+process.env.DSH_GEMINI_TRANSPORT = "web";
+
 import {
   apply,
   encodeEffortModelId,
@@ -1994,4 +1997,667 @@ test("executeWebGeminiDirect stops on stalled partial output without granting ex
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
   }
+});
+
+// ───────────────────────── 双通道：官方桌面端 Gemini.app 驱动与路由 ─────────────────────────
+import {
+  runGeminiDesktop,
+  checkGeminiDesktopAvailable,
+  extractLatestAssistantReply,
+  parseModelButtonLabel,
+  planDesktopAttachments,
+  buildInlinePrompt,
+  normalizeWindowState,
+  cleanDesktopBody,
+  DESKTOP_INLINE_LIMIT_CHARS
+} from "./gemini-desktop-driver.js";
+import {
+  resolveWebGeminiTransport,
+  normalizeWebGeminiTransport
+} from "./web-gemini-runner.js";
+
+/** 假的 Gemini.app：按 cua-driver 工具接口回放界面状态机，并记录全部调用。 */
+function makeFakeGeminiApp(opts = {}) {
+  const app = {
+    temp: false,
+    model: opts.initialModel || "Neon",
+    thinking: opts.initialThinking || "中",
+    popover: null,
+    input: "",
+    turns: [],
+    generating: 0,
+    calls: [],
+    ended: [],
+    tempBroken: Boolean(opts.tempBroken),
+    genPolls: opts.genPolls ?? 2,
+    reply: opts.reply ?? "**防抖**：停止触发后才执行。\n1. **节流**：固定间隔执行。",
+    plain: opts.plain ?? "防抖：停止触发后才执行。\n节流：固定间隔执行。"
+  };
+  const el = (role, label, token, extra = {}) => ({ role, label, element_token: token, frame: { x: 700, y: 100, w: 10, h: 10 }, ...extra });
+  const build = () => {
+    const els = [];
+    els.push({ role: "AXWindow", label: "Gemini - 光合作用解析", element_index: 0 });
+    els.push(el("AXHeading", "全部", "s0:side", { value: "已展开", frame: { x: 20, y: 200, w: 10, h: 10 } }));
+    els.push(el("AXButton", "发起新对话", "s0:new"));
+    els.push(el("AXTextArea", app.temp ? "通过临时对话提问" : "问问 Gemini", "s0:ta", { value: app.input }));
+    els.push(el("AXButton", "附加", "s0:attach"));
+    els.push(el("AXButton", app.thinking === "低" ? `${app.model}，选择模型` : `${app.model} ${app.thinking}，选择模型`, "s0:model")); // 实测：低 档不带后缀
+    els.push(app.generating > 0 ? el("AXButton", "停止回答", "s0:stop") : el("AXButton", "使用麦克风 (⌘D)", "s0:mic"));
+    if (app.input && app.generating <= 0) els.push(el("AXButton", "提交", "s0:send"));
+    for (const [i, t] of app.turns.entries()) {
+      els.push(el("AXHeading", t.user, `s0:h${i}`, { frame: { x: 700, y: 100 + i * 400, w: 10, h: 10 } }));
+      if (t.done && !(i === app.turns.length - 1 && app.generating > 0)) {
+        els.push(el("AXTextArea", app.plain, `s0:r${i}`, { value: app.plain, frame: { x: 700, y: 150 + i * 400, w: 10, h: 10 } }));
+      }
+    }
+    els.push(el("AXButton", "临时对话", "s0:temp"));
+    if (app.popover) {
+      els.push(el("AXPopover", "", "s0:pop"));
+      els.push(el("AXButton", "日常帮助、4 Hydrogen", "s0:m-Hydrogen", { selected: app.model === "Hydrogen" }));
+      els.push(el("AXButton", "更深入的分析、4 Neon", "s0:m-Neon", { selected: app.model === "Neon" }));
+      els.push(el("AXButton", "代码和复杂工作、4 Carbon", "s0:m-Carbon", { selected: app.model === "Carbon" }));
+      els.push(el("AXButton", "思考等级", "s0:think", app.thinking === "低" ? {} : { value: app.thinking }));
+      if (app.popover === "think") {
+        els.push(el("AXPopover", "", "s0:pop2"));
+        els.push(el("AXButton", "低、快速、高效", "s0:t-低"));
+        els.push(el("AXButton", "中、深度适中", "s0:t-中"));
+        els.push(el("AXButton", "高、超级详尽", "s0:t-高"));
+      }
+    }
+    els.forEach((e, i) => (e.element_index = i));
+    return els;
+  };
+  const observations = () => {
+    const out = [];
+    app.turns.forEach((t, i) => {
+      if (t.done && !(i === app.turns.length - 1 && app.generating > 0)) {
+        out.push({ role: "AXGroup", label: app.reply, frame: { x: 635, y: 150 + i * 400 } });
+      }
+    });
+    out.push({ role: "AXGroup", label: "Gemini 是一款 AI 工具，其回答未必正确无误。", frame: { x: 635, y: 900 } });
+    return out;
+  };
+  app.execCua = async (tool, args = {}) => {
+    app.calls.push({ tool, args });
+    switch (tool) {
+      case "list_windows":
+        return {
+          windows: [
+            { app_name: "Gemini", pid: 7, window_id: 2, title: "", layer: 0, bounds: { width: 300, height: 100 } },
+            { app_name: "Gemini", pid: 7, window_id: 1, title: "", layer: 0, bounds: { width: 1700, height: 990 } }
+          ]
+        };
+      case "get_window_state": {
+        if (args.window_id === 2) return { elements: [], observations: [] };
+        if (app.generating > 0 && !args.query) {
+          app.generating -= 1;
+          if (app.generating === 0 && app.turns.length) app.turns[app.turns.length - 1].done = true;
+        }
+        let els = build();
+        if (args.query === "AXTextArea") els = els.filter((e) => e.role === "AXTextArea" || e.role === "AXWindow");
+        return { elements: els, observations: observations(), truncated: false, snapshot_id: "s0" };
+      }
+      case "click": {
+        const t = args.element_token;
+        if (t === "s0:new") {
+          app.turns = [];
+          app.temp = false;
+          app.input = "";
+          app.popover = null;
+        } else if (t === "s0:temp") {
+          if (!app.tempBroken) app.temp = !app.temp;
+        } else if (t === "s0:model") app.popover = app.popover ? null : "model";
+        else if (t.startsWith("s0:m-")) app.model = t.slice(5);
+        else if (t === "s0:think") app.popover = "think";
+        else if (t.startsWith("s0:t-")) {
+          app.thinking = t.slice(5);
+          app.popover = null;
+        } else if (t === "s0:send") {
+          app.turns.push({ user: app.input, done: false });
+          app.input = "";
+          app.generating = app.genPolls;
+        } else if (t === "s0:stop") app.generating = 0;
+        return { effect: "confirmed" };
+      }
+      case "set_value":
+        app.input = args.value;
+        return { effect: "confirmed" };
+      case "press_key":
+        if (args.key === "escape" && !opts.escapeInert) app.popover = null;
+        return { effect: "unverifiable" };
+      case "end_session":
+        app.ended.push(args.session);
+        return { active: false };
+      default:
+        throw new Error("未知工具 " + tool);
+    }
+  };
+  return app;
+}
+
+const fastDriverOpts = { sleep: async () => {}, pollIntervalMs: 0, progressEveryMs: 1e12 };
+
+async function collectDesktop(gen) {
+  const events = [];
+  for await (const ev of gen) events.push(ev);
+  return { events, result: events.find((e) => e.kind === "result"), progress: events.filter((e) => e.kind === "progress").map((e) => e.text).join("") };
+}
+
+test("gemini-desktop-driver 纯函数：模型按钮解析、回复提取（取最新一轮、保留 Markdown、剔除免责声明）、附件规划与内联", () => {
+  assert.deepEqual(parseModelButtonLabel("Carbon 高，选择模型"), { code: "Carbon", thinking: "高" });
+  assert.equal(parseModelButtonLabel("附加"), null);
+
+  const el = (role, label, y, extra = {}) => ({ role, label, frame: { x: 700, y, w: 1, h: 1 }, ...extra });
+  const state = normalizeWindowState({
+    elements: [
+      el("AXHeading", "全部", 10),
+      el("AXTextArea", "通过临时对话提问", 900),
+      el("AXHeading", "上一轮提问", 100),
+      el("AXTextArea", "上一轮回答", 150, { value: "上一轮回答" }),
+      el("AXHeading", "本轮提问", 500),
+      el("AXTextArea", "防抖：等停止后执行\n节流：固定间隔\n￼", 550, { value: "防抖：等停止后执行\n节流：固定间隔\n￼" }),
+      el("AXButton", "Copy response", 700)
+    ],
+    observations: [
+      { role: "AXGroup", label: "1. **防抖**：等停止后执行\n 2. **节流**：固定间隔", frame: { x: 635, y: 550 } },
+      { role: "AXGroup", label: "Gemini 是一款 AI 工具，其回答未必正确无误。", frame: { x: 635, y: 880 } },
+      { role: "AXOutline", label: "边栏", frame: { x: 8, y: 150 } }
+    ]
+  });
+  const body = extractLatestAssistantReply(state);
+  assert.equal(body, "1. **防抖**：等停止后执行\n2. **节流**：固定间隔");
+  assert.doesNotMatch(body, /上一轮|本轮提问|免责|AI 工具|￼/);
+  assert.equal(cleanDesktopBody("a\u200b\n\n\n\n b  \n 1. x"), "a\n\n b\n1. x");
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-gd-att-"));
+  try {
+    const md = path.join(tmp, "材料.md");
+    const png = path.join(tmp, "图.png");
+    fs.writeFileSync(md, "# 标题\n正文", "utf8");
+    fs.writeFileSync(png, Buffer.from([1, 2, 3]));
+    assert.deepEqual(planDesktopAttachments([]), { ok: true, blocks: [], totalChars: 0 });
+    const okPlan = planDesktopAttachments([md]);
+    assert.equal(okPlan.ok, true);
+    assert.equal(okPlan.blocks[0].name, "材料.md");
+    const bin = planDesktopAttachments([md, png]);
+    assert.equal(bin.ok, false);
+    assert.equal(bin.fallbackToWeb, true);
+    assert.match(bin.reason, /二进制|图片|PDF/);
+    const big = planDesktopAttachments([md], { inlineLimit: 3 });
+    assert.equal(big.ok, false);
+    assert.equal(big.fallbackToWeb, true);
+    assert.match(big.reason, /内联上限/);
+    assert.ok(DESKTOP_INLINE_LIMIT_CHARS >= 10_000);
+    const inline = buildInlinePrompt("请总结", okPlan.blocks);
+    assert.match(inline, /请总结/);
+    assert.match(inline, /=== 随附材料：材料\.md ===[\s\S]*正文[\s\S]*=== 材料结束：材料\.md ===/);
+    assert.match(inline, /已直接内联/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("gemini-desktop-driver 可用性检测：排除空壳迷你窗选主窗口；非 macOS / 无窗口 / 不可达均如实说明", async () => {
+  const app = makeFakeGeminiApp();
+  const ok = await checkGeminiDesktopAvailable({ execCua: app.execCua, platform: "darwin" });
+  assert.equal(ok.available, true);
+  assert.equal(ok.windowId, 1, "必须选有输入框的主窗口，而不是 elements=0 的迷你窗");
+  assert.equal(ok.title, "Gemini - 光合作用解析");
+
+  const notMac = await checkGeminiDesktopAvailable({ execCua: app.execCua, platform: "linux" });
+  assert.equal(notMac.available, false);
+  assert.match(notMac.reason, /macOS/);
+
+  const none = await checkGeminiDesktopAvailable({ execCua: async () => ({ windows: [] }), platform: "darwin" });
+  assert.equal(none.available, false);
+  assert.match(none.reason, /未发现 Gemini\.app/);
+
+  const down = await checkGeminiDesktopAvailable({
+    execCua: async () => {
+      throw new Error("socket 连接被拒绝");
+    },
+    platform: "darwin"
+  });
+  assert.equal(down.available, false);
+  assert.match(down.reason, /cua-driver 不可达/);
+});
+
+test("runGeminiDesktop 全流程：新对话→强校验临时对话→切 Carbon 高→写入并回读→发送→轮询→提取最新回复→清理会话，全程后台", async () => {
+  const app = makeFakeGeminiApp();
+  const { result, progress } = await collectDesktop(
+    runGeminiDesktop({ promptText: "用3点简述防抖与节流", model: "carbon", thinking: "high", keepHistory: false, execCua: app.execCua, platform: "darwin", ...fastDriverOpts })
+  );
+  assert.equal(result.ok, true);
+  assert.equal(result.body, app.reply);
+  assert.equal(result.actualLabel, "4 Carbon 高");
+  assert.equal(result.tempVerified, true);
+  assert.match(progress, /临时对话/);
+  assert.equal(app.temp, true);
+  assert.equal(app.model, "Carbon");
+  assert.equal(app.thinking, "高");
+  assert.equal(app.popover, null, "不得残留弹出菜单");
+  const sendIdx = app.calls.findIndex((c) => c.tool === "click" && c.args.element_token === "s0:send");
+  const tempIdx = app.calls.findIndex((c) => c.tool === "click" && c.args.element_token === "s0:temp");
+  assert.ok(tempIdx >= 0 && tempIdx < sendIdx, "必须先进入临时对话再发送");
+  assert.equal(app.turns[0].user, "用3点简述防抖与节流");
+  // 纯后台铁律
+  for (const c of app.calls) {
+    const a = c.args;
+    assert.ok(!("foreground_fallback" in a) && !("bring_to_front" in a), `${c.tool} 不得抢前台`);
+    if (c.tool === "click") assert.equal(a.delivery_mode, "background");
+    assert.notEqual(a.delivery_mode, "foreground");
+  }
+  // 会话清理：所有调用同一专属 session，并 end_session
+  const sessions = new Set(app.calls.filter((c) => c.tool !== "list_windows" || c.args.session).map((c) => c.args.session).filter(Boolean));
+  assert.equal(app.ended.length, 1);
+  assert.ok(sessions.has(app.ended[0]));
+  assert.match(app.ended[0], /^dsh-gd-/);
+});
+
+test("runGeminiDesktop 临时对话无法确认时绝不发送；keepHistory=true 不点临时对话", async () => {
+  const broken = makeFakeGeminiApp({ tempBroken: true });
+  const r1 = await collectDesktop(runGeminiDesktop({ promptText: "你好", keepHistory: false, execCua: broken.execCua, platform: "darwin", ...fastDriverOpts }));
+  assert.equal(r1.result.ok, false);
+  assert.equal(r1.result.fallbackToWeb, true);
+  assert.match(r1.result.reason, /无法确认已进入「临时对话」/);
+  assert.ok(!broken.calls.some((c) => c.tool === "set_value"), "未确认临时对话前不得写入输入框");
+  assert.equal(broken.turns.length, 0);
+  assert.equal(broken.ended.length, 1, "失败路径也要 end_session");
+
+  const keep = makeFakeGeminiApp();
+  const r2 = await collectDesktop(runGeminiDesktop({ promptText: "你好", keepHistory: true, model: "neon", thinking: "medium", execCua: keep.execCua, platform: "darwin", ...fastDriverOpts }));
+  assert.equal(r2.result.ok, true);
+  assert.equal(r2.result.tempVerified, false);
+  assert.ok(!keep.calls.some((c) => c.tool === "click" && c.args.element_token === "s0:temp"));
+  assert.equal(keep.temp, false);
+});
+
+test("runGeminiDesktop 收起弹出层：Esc 无效时改点模型按钮收起；思考等级「低」回读无后缀也算成功", async () => {
+  const app = makeFakeGeminiApp({ escapeInert: true, initialModel: "Carbon", initialThinking: "高" });
+  app.popover = "model"; // 模拟上次残留
+  const origExec = app.execCua;
+  app.execCua = async (tool, args) => {
+    const res = await origExec(tool, args);
+    return res;
+  };
+  const r = await collectDesktop(runGeminiDesktop({ promptText: "你好", model: "neon", thinking: "low", execCua: app.execCua, platform: "darwin", ...fastDriverOpts }));
+  assert.equal(r.result.ok, true);
+  assert.equal(app.popover, null, "不得残留弹出菜单");
+  assert.equal(app.model, "Neon");
+  assert.equal(app.thinking, "低");
+});
+
+test("runGeminiDesktop 模型已匹配时不乱点选择器；auto 模型不设思考等级", async () => {
+  const app = makeFakeGeminiApp({ initialModel: "Neon", initialThinking: "中" });
+  const r = await collectDesktop(runGeminiDesktop({ promptText: "你好", model: "neon", thinking: "medium", execCua: app.execCua, platform: "darwin", ...fastDriverOpts }));
+  assert.equal(r.result.ok, true);
+  assert.ok(!app.calls.some((c) => c.tool === "click" && c.args.element_token === "s0:model"));
+  assert.equal(r.result.actualLabel, "4 Neon 中");
+});
+
+test("runGeminiDesktop 附件：空则纯文本；小 md 内联且标注；二进制 / 超限直接 fallbackToWeb 且不碰界面", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-gd-run-att-"));
+  try {
+    const md = path.join(tmp, "小材料.md");
+    const png = path.join(tmp, "截图.png");
+    fs.writeFileSync(md, "# 小材料\n关键内容ABC", "utf8");
+    fs.writeFileSync(png, Buffer.from([137, 80, 78, 71]));
+
+    const a1 = makeFakeGeminiApp();
+    const r1 = await collectDesktop(runGeminiDesktop({ promptText: "总结附件", uploadFiles: [md], execCua: a1.execCua, platform: "darwin", ...fastDriverOpts }));
+    assert.equal(r1.result.ok, true);
+    assert.equal(r1.result.inlineAttachments, 1);
+    assert.match(a1.turns[0].user, /总结附件/);
+    assert.match(a1.turns[0].user, /=== 随附材料：小材料\.md ===[\s\S]*关键内容ABC/);
+    assert.match(r1.progress, /内联/);
+
+    const a2 = makeFakeGeminiApp();
+    const r2 = await collectDesktop(runGeminiDesktop({ promptText: "看图", uploadFiles: [png], execCua: a2.execCua, platform: "darwin", ...fastDriverOpts }));
+    assert.equal(r2.result.ok, false);
+    assert.equal(r2.result.fallbackToWeb, true);
+    assert.match(r2.result.reason, /二进制|图片/);
+    assert.equal(a2.calls.filter((c) => c.tool !== "end_session").length, 0, "不应触碰界面");
+
+    const a3 = makeFakeGeminiApp();
+    const r3 = await collectDesktop(runGeminiDesktop({ promptText: "总结", uploadFiles: [md], inlineLimit: 5, execCua: a3.execCua, platform: "darwin", ...fastDriverOpts }));
+    assert.equal(r3.result.fallbackToWeb, true);
+    assert.match(r3.result.reason, /超过桌面端输入框可靠内联上限/);
+    assert.equal(a3.turns.length, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("runGeminiDesktop 取消（AbortSignal）时：后台点停止回答、收起菜单并 end_session", async () => {
+  const app = makeFakeGeminiApp({ genPolls: 1000 });
+  const ac = new AbortController();
+  let polls = 0;
+  const sleep = async () => {
+    polls += 1;
+    if (polls >= 3) ac.abort(new Error("用户取消"));
+    if (ac.signal.aborted) throw ac.signal.reason;
+  };
+  await assert.rejects(
+    collectDesktop(runGeminiDesktop({ promptText: "长任务", signal: ac.signal, execCua: app.execCua, platform: "darwin", sleep, pollIntervalMs: 0 })),
+    /用户取消/
+  );
+  assert.equal(app.generating, 0, "应已点击停止回答");
+  assert.equal(app.popover, null);
+  assert.equal(app.ended.length, 1);
+});
+
+test("runGeminiDesktop 轮询超时：本轮已提交则不回退（避免重复提问），并保留半截正文", async () => {
+  const app = makeFakeGeminiApp({ genPolls: 1000 });
+  let t = 0;
+  const r = await collectDesktop(
+    runGeminiDesktop({ promptText: "慢", execCua: app.execCua, platform: "darwin", ...fastDriverOpts, maxWaitMs: 1000, now: () => (t += 400) })
+  );
+  assert.equal(r.result.ok, false);
+  assert.equal(r.result.fallbackToWeb, false);
+  assert.match(r.result.reason, /未自动回退/);
+  assert.equal(app.ended.length, 1);
+});
+
+test("resolveWebGeminiTransport 优先级：显式参数 / state.transport > 环境变量 > auto", () => {
+  assert.equal(resolveWebGeminiTransport({ env: {} }), "auto");
+  assert.equal(resolveWebGeminiTransport({ env: { DSH_GEMINI_TRANSPORT: "desktop" } }), "desktop");
+  assert.equal(resolveWebGeminiTransport({ state: { transport: "web" }, env: { DSH_GEMINI_TRANSPORT: "desktop" } }), "web");
+  assert.equal(resolveWebGeminiTransport({ transport: "auto", state: { transport: "web" }, env: { DSH_GEMINI_TRANSPORT: "desktop" } }), "auto");
+  assert.equal(resolveWebGeminiTransport({ env: { DSH_GEMINI_TRANSPORT: "乱写" } }), "auto");
+  assert.equal(normalizeWebGeminiTransport("桌面端"), "desktop");
+  assert.equal(normalizeWebGeminiTransport("网页版"), "web");
+  assert.equal(normalizeWebGeminiTransport("x"), "");
+});
+
+function makeWebFactory(bodyText, counter = { n: 0 }) {
+  return () => {
+    counter.n += 1;
+    return {
+      async initialize() {},
+      async callTool() {},
+      async runScript(code) {
+        if (code.includes("browser.open")) return { ok: true, pageId: 9, baselineCount: 0, actualPickerLine: "当前模式为“Neon 中”", uploadedNames: [], notes: [] };
+        if (code.includes("message-content")) return { ok: true, done: true, text: bodyText, url: "https://gemini.google.com/app/web1" };
+        return { ok: true };
+      }
+    };
+  };
+}
+
+function makeDesktopRunner(result, seen = []) {
+  return async function* (args) {
+    seen.push(args);
+    yield { kind: "progress", text: "桌面端进度\n" };
+    yield { kind: "result", ...result };
+  };
+}
+
+async function runDirect(params) {
+  const events = [];
+  for await (const ev of executeWebGeminiDirect({
+    promptText: "测试问题",
+    state: { role: "none", model: "neon", thinking: "medium", webSearch: false, keepHistory: false },
+    bypassQueue: true,
+    pollWindowMs: 500,
+    maxPollRounds: 3,
+    ...params
+  })) {
+    events.push(ev);
+  }
+  return {
+    events,
+    done: events.find((e) => e.kind === "done"),
+    blocked: events.find((e) => e.kind === "blocked"),
+    progress: events.filter((e) => e.kind === "progress").map((e) => e.text).join("")
+  };
+}
+
+test("executeWebGeminiDirect transport=auto：桌面端可用时优先走桌面端，归档与 LATEST 记录 channel=desktop", async () => {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wg-auto-desktop-"));
+  try {
+    const webCount = { n: 0 };
+    const seen = [];
+    const r = await runDirect({
+      cwd: workDir,
+      transport: "auto",
+      desktopChecker: async () => ({ available: true, pid: 1, windowId: 1 }),
+      desktopRunner: makeDesktopRunner({ ok: true, body: "桌面端正文：防抖等停止后执行。", actualLabel: "4 Carbon 高", thinkingLabel: "高" }, seen),
+      clientFactory: makeWebFactory("网页端正文", webCount),
+      state: { role: "none", model: "carbon", thinking: "high", webSearch: true, keepHistory: false }
+    });
+    assert.ok(r.done, "应完成");
+    assert.equal(r.done.channel, "desktop");
+    assert.equal(r.done.actualLabel, "4 Carbon 高");
+    assert.match(r.done.body, /桌面端正文/);
+    assert.equal(webCount.n, 0, "不应创建网页客户端");
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].model, "carbon");
+    assert.equal(seen[0].thinking, "high");
+    assert.equal(seen[0].keepHistory, false);
+    assert.match(r.progress, /官方桌面端/);
+    assert.match(r.progress, /没有联网搜索开关/);
+    const md = fs.readFileSync(r.done.resultFile, "utf8");
+    assert.match(md, /执行通道：官方桌面端 Gemini\.app/);
+    assert.match(md, /桌面端正文/);
+    assert.equal(readLatestIndex(workDir).latest.channel, "desktop");
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("executeWebGeminiDirect transport=auto：桌面端不可用 / 附件超限 / 罐头拒答 → 平滑回退网页版并说明原因", async () => {
+  const cases = [
+    {
+      name: "不可用",
+      checker: async () => ({ available: false, reason: "未发现 Gemini.app 窗口" }),
+      runner: null,
+      expect: /未发现 Gemini\.app 窗口/
+    },
+    {
+      name: "附件超限",
+      checker: async () => ({ available: true }),
+      runner: makeDesktopRunner({ ok: false, fallbackToWeb: true, reason: "随附材料约 338K 字符，超过桌面端输入框可靠内联上限" }),
+      expect: /超过桌面端输入框可靠内联上限/
+    },
+    {
+      name: "桌面端罐头拒答",
+      checker: async () => ({ available: true }),
+      runner: makeDesktopRunner({ ok: true, body: "我只是一个语言模型，理解不了这个问题。", actualLabel: "4 Neon 中" }),
+      expect: /罐头拒答/
+    }
+  ];
+  for (const c of cases) {
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wg-auto-fallback-"));
+    try {
+      const webCount = { n: 0 };
+      const r = await runDirect({
+        cwd: workDir,
+        transport: "auto",
+        desktopChecker: c.checker,
+        ...(c.runner ? { desktopRunner: c.runner } : { desktopRunner: () => { throw new Error("不应调用"); } }),
+        clientFactory: makeWebFactory("网页端完整正文", webCount)
+      });
+      assert.ok(r.done, `${c.name} 应回退并完成`);
+      assert.equal(r.done.channel, "web", c.name);
+      assert.equal(webCount.n, 1, c.name);
+      assert.match(r.progress, c.expect, c.name);
+      assert.match(r.progress, /自动回退到专属浏览器网页版/, c.name);
+      assert.match(r.done.fallbackReason, c.expect, c.name);
+      assert.match(fs.readFileSync(r.done.resultFile, "utf8"), /执行通道：专属浏览器网页版/, c.name);
+      assert.equal(readLatestIndex(workDir).latest.channel, "web", c.name);
+    } finally {
+      fs.rmSync(workDir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("executeWebGeminiDirect transport=desktop：仅桌面端、不回退；web：绝不探测桌面端；桌面端已提交后异常不回退", async () => {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wg-desktop-only-"));
+  try {
+    const webCount = { n: 0 };
+    const d = await runDirect({
+      cwd: workDir,
+      transport: "desktop",
+      desktopChecker: async () => ({ available: false, reason: "cua-driver 不可达" }),
+      clientFactory: makeWebFactory("不该出现", webCount)
+    });
+    assert.equal(d.done, undefined);
+    assert.ok(d.blocked);
+    assert.match(d.blocked.reason, /仅桌面端/);
+    assert.match(d.blocked.reason, /cua-driver 不可达/);
+    assert.equal(webCount.n, 0);
+
+    let checkerCalls = 0;
+    const w = await runDirect({
+      cwd: workDir,
+      transport: "web",
+      desktopChecker: async () => {
+        checkerCalls += 1;
+        return { available: true };
+      },
+      desktopRunner: () => { throw new Error("不应调用"); },
+      clientFactory: makeWebFactory("网页端正文", webCount)
+    });
+    assert.equal(checkerCalls, 0);
+    assert.equal(w.done.channel, "web");
+    assert.equal(webCount.n, 1);
+
+    const webCount2 = { n: 0 };
+    const hard = await runDirect({
+      cwd: workDir,
+      transport: "auto",
+      desktopChecker: async () => ({ available: true }),
+      desktopRunner: makeDesktopRunner({ ok: false, fallbackToWeb: false, reason: "桌面端中途异常（本轮已提交）" }),
+      clientFactory: makeWebFactory("不该出现", webCount2)
+    });
+    assert.ok(hard.blocked);
+    assert.match(hard.blocked.reason, /本轮已提交/);
+    assert.equal(webCount2.n, 0, "已提交的轮次不得再发给网页端造成重复提问");
+
+    const envPinned = await runDirect({
+      cwd: workDir,
+      env: { DSH_GEMINI_TRANSPORT: "web" },
+      desktopChecker: async () => { checkerCalls += 1; return { available: true }; },
+      clientFactory: makeWebFactory("环境变量钉死网页", webCount)
+    });
+    assert.equal(envPinned.done.channel, "web");
+    assert.equal(checkerCalls, 0);
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("executeWebGeminiDirect continueUrl：auto 走网页端并提示，desktop 明确 blocked；桌面端内联附件走 desktopRunner 的 uploadFiles", async () => {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wg-continue-"));
+  try {
+    const url = "https://gemini.google.com/app/abc123";
+    let checkerCalls = 0;
+    const webCount = { n: 0 };
+    const a = await runDirect({
+      cwd: workDir,
+      transport: "auto",
+      continueUrl: url,
+      desktopChecker: async () => { checkerCalls += 1; return { available: true }; },
+      clientFactory: makeWebFactory("续聊正文", webCount)
+    });
+    assert.equal(checkerCalls, 0);
+    assert.equal(a.done.channel, "web");
+    assert.match(a.progress, /官方桌面端无法按链接精确定位续聊/);
+
+    const d = await runDirect({
+      cwd: workDir,
+      transport: "desktop",
+      continueUrl: url,
+      desktopChecker: async () => ({ available: true }),
+      clientFactory: makeWebFactory("不该出现", webCount)
+    });
+    assert.ok(d.blocked);
+    assert.match(d.blocked.reason, /续聊链接/);
+
+    const f = path.join(workDir, "资料.md");
+    fs.writeFileSync(f, "# 资料\n内容", "utf8");
+    const seen = [];
+    const withFile = await runDirect({
+      cwd: workDir,
+      transport: "desktop",
+      files: [f],
+      desktopChecker: async () => ({ available: true }),
+      desktopRunner: makeDesktopRunner({ ok: true, body: "基于资料的回答", actualLabel: "4 Neon 中" }, seen)
+    });
+    assert.equal(withFile.done.channel, "desktop");
+    assert.ok(seen[0].uploadFiles.length >= 1);
+    assert.ok(!/已随附上传本地脱敏文件/.test(seen[0].promptText), "桌面端不得声称已上传文件");
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("网页端：4 Neon 菜单匹配不依赖“新”字；罐头拒答句式补齐", () => {
+  const code = buildSetupAndSendRunCode({ model: "neon", thinking: "medium", webSearch: false, keepHistory: false, continueUrl: "", uploadFiles: [], promptText: "hi" });
+  assert.match(code, /isRoleWith\("menuitemradio", "Neon"\)/);
+  assert.match(code, /isRoleWith\("menuitemradio", "Carbon"\)/);
+  assert.match(code, /isRoleWith\("menuitemradio", "Hydrogen"\)/);
+  assert.doesNotMatch(code, /新\s*Neon|4\s*新/);
+  for (const s of [
+    "我只是一个语言模型，不具备这方面的信息或能力",
+    "请恕我爱莫能助，我只是一个语言模型",
+    "我只是一个语言模型，理解不了这个问题",
+    "我只是一个语言模型，无法提供这方面的帮助",
+    "我只会生成文本，你提出的问题超出了我的程序逻辑范畴",
+    "由于程序代码的局限，我没法办到"
+  ]) {
+    assert.equal(isGenericWebGeminiRefusal(s), true, s);
+    assert.equal(isGenericWebGeminiRefusal(s + "。"), true, s + "。");
+  }
+  assert.equal(isGenericWebGeminiRefusal("我只是一个语言模型，下面给出完整方案：第一步……"), false);
+});
+
+test("web-gemini-cli.mjs --transport：合法值解析进 dry-run 链路，非法值明确报错，--help 含说明", () => {
+  const cliPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "web-gemini-cli.mjs");
+  const helpOut = execFileSync(process.execPath, [cliPath, "--help"], { encoding: "utf8" });
+  assert.match(helpOut, /--transport <通道>/);
+  assert.match(helpOut, /DSH_GEMINI_TRANSPORT/);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wg-cli-transport-"));
+  try {
+    for (const arg of [["--transport", "desktop"], ["--transport=auto"], ["--transport", "web"]]) {
+      const out = execFileSync(process.execPath, [cliPath, ...arg, "--instruction", "你好", "--cwd", tmpDir, "--dry-run", "--json"], { encoding: "utf8" });
+      assert.equal(JSON.parse(out).status, "dry-run");
+    }
+    let err = null;
+    try {
+      execFileSync(process.execPath, [cliPath, "--transport", "乱来", "--instruction", "你好", "--cwd", tmpDir, "--dry-run"], { encoding: "utf8", stdio: "pipe" });
+    } catch (e) {
+      err = e;
+    }
+    assert.ok(err, "非法 --transport 应非零退出");
+    assert.match(String(err.stderr), /不支持的 --transport 值/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("createOutsourceStore 与 /web-gemini 指令：transport 透传与状态展示（desktop / transport=web / transport auto）", async () => {
+  const store = createOutsourceStore();
+  const updated = store.update("s1", { enabled: true, transport: "desktop" });
+  assert.equal(updated.transport, "desktop");
+  assert.equal(store.consumeForTurn("s1").transport, "desktop");
+  assert.throws(() => store.update("s1", { transport: "火星" }), /不支持的通道/);
+  assert.equal(store.update("s1", { transport: "" }).transport, "");
+
+  const store2 = createOutsourceStore({ probeFn: async () => ({ connected: true }) });
+  const r1 = await handleWebGeminiCommand("desktop carbon high", "s2", store2);
+  assert.equal(r1.kind, "success");
+  assert.equal(store2.getRaw("s2").transport, "desktop");
+  assert.equal(store2.getRaw("s2").enabled, true);
+  assert.match(r1.text, /仅官方桌面端 Gemini\.app（不回退）/);
+  const r2 = await handleWebGeminiCommand("transport=web", "s2", store2);
+  assert.equal(store2.getRaw("s2").transport, "web");
+  assert.match(r2.text, /仅专属浏览器网页版/);
+  const r3 = await handleWebGeminiCommand("transport auto", "s2", store2);
+  assert.equal(store2.getRaw("s2").transport, "auto");
+  assert.match(r3.text, /官方桌面端 Gemini\.app 优先/);
+  const bad = await handleWebGeminiCommand("transport=火星", "s2", store2);
+  assert.equal(bad.kind, "error");
+  assert.match(bad.text, /不支持的通道/);
+  assert.match(r3.text, /\[wg:v=6;enabled=1;model=carbon;thinking=high;search=0;once=1;keep=0;proj=0;conn=1\]/);
 });

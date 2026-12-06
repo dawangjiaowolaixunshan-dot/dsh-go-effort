@@ -11,7 +11,8 @@ import {
   readLatestIndex,
   resolveLatestIndexPath,
   isValidGeminiAppUrl,
-  executeWebGeminiDirect
+  executeWebGeminiDirect,
+  normalizeWebGeminiTransport
 } from "./web-gemini-runner.js";
 import {
   normalizeWebGeminiModel,
@@ -46,6 +47,8 @@ function printHelp() {
   --no-web-search            关闭谷歌联网搜索
   --keep-history             保留网页对话记录（默认无痕临时对话）
   --continue-url <url|auto>  续聊指定网页链接，或传 auto 自动读取 LATEST.json 中的 lastChatUrl
+  --transport <通道>         执行通道：auto | desktop | web（默认 auto：官方桌面端 Gemini.app 优先，不可用时自动回退网页版；
+                             desktop 仅桌面端不回退；web 仅 BrowserOS neo 网页版；也可用环境变量 DSH_GEMINI_TRANSPORT 设置）
   --json                     以结构化 JSON 格式输出极简结果摘要
   --dry-run                  仅本地打包、角色包装与参数校验，不连接浏览器（安全自测模式）
 
@@ -85,6 +88,7 @@ function parseCliArgs(argv) {
     webSearch: null,
     keepHistory: false,
     continueUrl: "",
+    transport: "",
     json: false,
     dryRun: false
   };
@@ -170,6 +174,11 @@ function parseCliArgs(argv) {
       opts.webSearch = true;
     } else if (arg === "--no-web-search") {
       opts.webSearch = false;
+    } else if (arg === "--transport" || arg.startsWith("--transport=")) {
+      const val = arg === "--transport" ? needValue(arg, i++) : arg.slice(12);
+      const tr = normalizeWebGeminiTransport(val);
+      if (!tr) throw new Error(`不支持的 --transport 值：${val}（可选：auto / desktop / web）`);
+      opts.transport = tr;
     } else if (arg === "--keep-history") {
       opts.keepHistory = true;
     } else if (arg === "--continue-url") {
@@ -358,7 +367,8 @@ async function main() {
     keepHistory: Boolean(opts.keepHistory) || Boolean(resolvedContinueUrl),
     attachProject: Boolean(opts.attachProject),
     continueChat: Boolean(resolvedContinueUrl),
-    lastChatUrl: resolvedContinueUrl
+    lastChatUrl: resolvedContinueUrl,
+    transport: opts.transport
   };
 
   if (opts.dryRun) {
@@ -422,7 +432,8 @@ async function main() {
     files: opts.files,
     includeGitDiff: Boolean(opts.gitDiff),
     testSummary,
-    continueUrl: resolvedContinueUrl
+    continueUrl: resolvedContinueUrl,
+    transport: opts.transport
   })) {
     if (ev.kind === "progress" && ev.text) {
       process.stderr.write(ev.text);
@@ -441,6 +452,7 @@ async function main() {
       {
         status: "blocked",
         role,
+        ...(finalEvent.channel ? { channel: finalEvent.channel } : {}),
         pageId: finalEvent.pageId ?? null,
         url: finalEvent.url || "",
         resultFile: finalEvent.resultFile || "",
@@ -457,6 +469,8 @@ async function main() {
       role: finalEvent.role || role,
       verdict: finalEvent.verdict || "UNKNOWN",
       actualLabel: finalEvent.actualLabel || "",
+      channel: finalEvent.channel || "web",
+      ...(finalEvent.fallbackReason ? { fallbackReason: finalEvent.fallbackReason } : {}),
       elapsedSec: finalEvent.elapsedSec || 0,
       charCount: String(finalEvent.body || "").length,
       resultFile: finalEvent.resultFile || "",

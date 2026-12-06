@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { runGeminiDesktop, checkGeminiDesktopAvailable } from "./gemini-desktop-driver.js";
 
 export const DEFAULT_MCP_URL = "http://127.0.0.1:9010/mcp";
 export const DEFAULT_WEB_GEMINI_COOLDOWN_MS = 10_000;
@@ -333,6 +334,9 @@ export function isGenericWebGeminiRefusal(bodyText) {
     /^我只会生成文本[，,。.!！\s]*(你提出的|这|该问题)?.*(超出|无法|没法|不能|帮不上)/.test(compact) ||
     /^(?:(?:很抱歉|抱歉|对不起|请恕我爱莫能助)[，,。.!！\s]*)?我(?:只)?是一个文本\s*(?:AI|人工智能|模型)[，,。.!！\s]*(?:在?这(?:方面)?|该问题)?.*(超出|无法|没法|不能|帮不上|帮不到|帮不了)/.test(compact) ||
     /^作为(一个)?(大型)?语言模型[，,。.!！\s]*我(暂时)?(无法|不能|没法|帮不上|无法协助|无法处理)/.test(compact) ||
+    /^(?:很抱歉|抱歉|对不起)?[，,。.!！\s]*请恕我爱莫能助[，,。.!！\s]*(?:我(?:只)?是一个(?:大型)?语言模型[，,。.!！\s]*)?$/.test(compact) ||
+    /^(?:(?:很抱歉|抱歉|对不起|请恕我爱莫能助)[，,。.!！\s]*)?我(?:只)?是一个(?:大型)?语言模型[，,。.!！\s]*$/.test(compact) ||
+    /^(?:(?:很抱歉|抱歉|对不起|请恕我爱莫能助)[，,。.!！\s]*)?我(?:只)?(?:会生成文本|是一个(?:大型)?语言模型)[，,。.!！\s]*(?:不具备这方面的信息或能力|理解不了这个问题|无法提供这方面的帮助|你提出的问题超出了我的程序逻辑范畴)/.test(compact) ||
     /^(I'm|I am)\s+(just\s+)?a\s+(text-based\s+)?(AI|language model)\b.*(can't|cannot|unable|don't have the ability|beyond my)/i.test(compact) ||
     /^(Sorry[,\s]+)?I\s+(can't|cannot)\s+help\s+with\s+that[.!]?$/i.test(compact)
   );
@@ -973,6 +977,7 @@ export function updateLatestIndex(cwd = "", entry = {}, archiveRoot = "") {
     charCount: Number(entry.charCount || 0),
     preview: makeCleanPreview(entry.preview || entry.body || "", 300),
     sessionId: String(entry.sessionId || "").trim(),
+    channel: entry.channel === "desktop" ? "desktop" : "web",
     createdAt: entry.createdAt || new Date().toISOString()
   };
 
@@ -1386,9 +1391,11 @@ export function archiveWebGeminiResult({
   keepHistory,
   url,
   elapsedSec,
-  packStats
+  packStats,
+  channel = "web"
 }) {
   try {
+    const isDesktopChannel = channel === "desktop";
     let targetPath = resultFile;
     if (!targetPath) {
       const baseOut = resolveArchiveBaseDir(cwd);
@@ -1408,10 +1415,11 @@ export function archiveWebGeminiResult({
       ...(normRole !== "none" ? [`- 工作流角色：${roleInfo.name}（${normRole}）`] : []),
       ...(isRefusal ? [`- 异常标记：疑似谷歌网页版短时罐头拒答（已保留此文件，未覆盖 LATEST.json）`] : []),
       ...(resolvedVerdict && resolvedVerdict !== "UNKNOWN" ? [`- 审稿判定：VERDICT: ${resolvedVerdict}`] : []),
-      `- 实际网页模型：${actualModel || "未知"}`,
+      `- 执行通道：${isDesktopChannel ? "官方桌面端 Gemini.app" : "专属浏览器网页版"}`,
+      `- ${isDesktopChannel ? "实际模型" : "实际网页模型"}：${actualModel || "未知"}`,
       ...(actualThinking ? [`- 思考强度：${actualThinking}`] : []),
-      `- 谷歌联网搜索：${webSearch ? "开启" : "关闭"}`,
-      `- 网页会话记录：${keepHistory ? "保留历史" : "无痕临时对话"}`,
+      `- 谷歌联网搜索：${isDesktopChannel ? "桌面端无开关，由模型按需自动联网" : (webSearch ? "开启" : "关闭")}`,
+      `- ${isDesktopChannel ? "桌面端会话记录" : "网页会话记录"}：${keepHistory ? "保留历史" : "无痕临时对话"}`,
       `- 执行耗时：${elapsedSec} 秒（反重力额度消耗：0）`,
       `- 完成时间：${new Date().toLocaleString("zh-CN", { hour12: false })}`,
       ...(url ? [`- 网页链接：${url}`] : []),
@@ -1435,7 +1443,8 @@ export function archiveWebGeminiResult({
           verdict: resolvedVerdict,
           charCount: String(body || "").length,
           preview: body,
-          sessionId
+          sessionId,
+          channel
         });
       } catch {
         // Non-fatal if index update fails
@@ -3002,6 +3011,31 @@ export function createWebGeminiSerialQueue({
 
 const defaultWebGeminiQueue = createWebGeminiSerialQueue();
 
+export const WEB_GEMINI_TRANSPORTS = Object.freeze(["auto", "desktop", "web"]);
+
+export function normalizeWebGeminiTransport(raw) {
+  const v = String(raw ?? "").trim().toLowerCase();
+  if (!v) return "";
+  if (["auto", "自动"].includes(v)) return "auto";
+  if (["desktop", "app", "桌面", "桌面端"].includes(v)) return "desktop";
+  if (["web", "browser", "网页", "网页端", "网页版"].includes(v)) return "web";
+  return "";
+}
+
+/** 通道优先级：显式参数 / state.transport > 环境变量 DSH_GEMINI_TRANSPORT > auto。 */
+export function resolveWebGeminiTransport({ transport = "", state = null, env = process.env } = {}) {
+  return (
+    normalizeWebGeminiTransport(transport) ||
+    normalizeWebGeminiTransport(state?.transport) ||
+    normalizeWebGeminiTransport(env?.DSH_GEMINI_TRANSPORT) ||
+    "auto"
+  );
+}
+
+export function describeWebGeminiChannel(channel) {
+  return channel === "desktop" ? "官方桌面端 Gemini.app" : "专属浏览器网页版（BrowserOS neo）";
+}
+
 export function getDefaultWebGeminiQueueStatus(mcpUrl = DEFAULT_MCP_URL) {
   return defaultWebGeminiQueue.getStatus(mcpUrl);
 }
@@ -3037,8 +3071,14 @@ export async function* executeWebGeminiDirect({
   refusalRetryDelayMs = 3_000,
   maxStreamErrorRetries = 1,
   maxStalledPartialRounds = 4,
+  transport = "",
+  desktopRunner = runGeminiDesktop,
+  desktopChecker = checkGeminiDesktopAvailable,
+  execCua,
+  env = process.env,
   writeLog = () => {}
 }) {
+  const transportMode = resolveWebGeminiTransport({ transport, state, env });
   const roleId = normalizeWebGeminiRole(state?.role) || "none";
   const roleInfo = getWebGeminiRoleInfo(roleId);
   const modelName = state?.modelInfo?.name || state?.model || "4 Neon";
@@ -3048,7 +3088,7 @@ export async function* executeWebGeminiDirect({
 
   yield {
     kind: "progress",
-    text: `🌐 已切换直通「Gemini 网页免费池（${targetDesc}${roleDesc}${state?.webSearch ? " · 联网" : ""}）」，彻底绕开反重力，不消耗 AGY 额度。\n`
+    text: `🌐 已切换直通「Gemini 网页免费池（${targetDesc}${roleDesc}${state?.webSearch ? " · 联网" : ""}）」，彻底绕开反重力，不消耗 AGY 额度。通道策略：${transportMode === "auto" ? "自动（官方桌面端优先，网页版备用）" : transportMode === "desktop" ? "仅官方桌面端" : "仅网页版"}。\n`
   };
 
   // Resolve continue-chat URL if requested
@@ -3224,6 +3264,7 @@ export async function* executeWebGeminiDirect({
     finalPromptParts.push(autoLatestContext);
   }
   finalPromptParts.push(wrappedPrompt);
+  const desktopPrompt = finalPromptParts.join("\n").trim();
   if (uploadFiles.length > 0) {
     const names = uploadFiles.map((f) => path.basename(f)).join("、");
     finalPromptParts.push(`\n（已随附上传本地脱敏文件：${names}，请直接基于随附文件内容作答）`);
@@ -3261,7 +3302,99 @@ export async function* executeWebGeminiDirect({
     }
 
     const execStartedAt = Date.now();
-    const client = typeof clientFactory === "function"
+    let channel = "web";
+    let fallbackReason = "";
+    let desktopOk = null;
+    let client = null;
+    let pageId = null;
+    let actualLabel = parseActualModelLabel("", modelName, thinkingLabel);
+    let finalBody = "";
+    let finalUrl = "";
+    let done = false;
+    let finalWebSearch = effectiveWebSearch;
+    let finalKeepHistory = effectiveKeepHistory;
+    let finalContinueUrl = resolvedContinueUrl;
+
+    // ── 通道一：官方桌面端 Gemini.app（auto 优先 / desktop 强制），失败时 auto 平滑回退网页版 ──
+    if (transportMode !== "web") {
+      let desktopFailReason = "";
+      let desktopHardFail = false;
+      if (resolvedContinueUrl) {
+        desktopFailReason = "指定了网页续聊链接，官方桌面端无法按链接精确定位续聊";
+      } else {
+        let avail = null;
+        try {
+          avail = await desktopChecker({ execCua, signal });
+        } catch (err) {
+          avail = { available: false, reason: err instanceof Error ? err.message : String(err) };
+        }
+        if (!avail?.available) desktopFailReason = avail?.reason || "官方桌面端当前不可用";
+      }
+      if (!desktopFailReason) {
+        queueOutcome.touchedBrowser = true;
+        if (state?.webSearch) {
+          yield { kind: "progress", text: "ℹ️ 官方桌面端没有联网搜索开关，由 Gemini 按需自动联网，本次忽略「联网搜索」开关。\n" };
+        }
+        yield { kind: "progress", text: `🖥️ 正在通过官方桌面端 Gemini.app 纯后台执行（${effectiveKeepHistory ? "保留历史" : "无痕临时对话"}），配置 ${targetDesc}…\n` };
+        let dres = null;
+        try {
+          for await (const dev of desktopRunner({
+            promptText: desktopPrompt,
+            model: state?.model || "neon",
+            thinking: state?.thinking || "medium",
+            keepHistory: effectiveKeepHistory,
+            uploadFiles,
+            signal,
+            ...(execCua ? { execCua } : {})
+          })) {
+            if (dev?.kind === "progress" && dev.text) yield { kind: "progress", text: dev.text };
+            else if (dev?.kind === "result") dres = dev;
+          }
+        } catch (err) {
+          if (signal?.aborted) throw err;
+          dres = { ok: false, fallbackToWeb: true, reason: `桌面端异常：${err instanceof Error ? err.message : String(err)}` };
+        }
+        writeLog("web-gemini desktop result", { ok: dres?.ok, fallbackToWeb: dres?.fallbackToWeb, reason: dres?.reason });
+        if (dres?.ok && dres.body) {
+          const cleaned = cleanExtractedGeminiBody(dres.body, []);
+          if (transportMode === "auto" && isGenericWebGeminiRefusal(cleaned)) {
+            desktopFailReason = "官方桌面端返回了疑似罐头拒答";
+          } else {
+            desktopOk = dres;
+            channel = "desktop";
+            finalBody = cleaned || dres.body;
+            actualLabel = dres.actualLabel || actualLabel;
+            finalWebSearch = false;
+            finalKeepHistory = effectiveKeepHistory;
+            finalContinueUrl = "";
+            done = true;
+          }
+        } else {
+          desktopFailReason = dres?.reason || "官方桌面端未能返回结果";
+          desktopHardFail = dres?.fallbackToWeb === false;
+          if (dres?.partialBody) {
+            desktopFailReason += `\n\n#### 已生成的部分正文（供参考，未写入 \`LATEST.json\`）\n\n${String(dres.partialBody).slice(0, 4000)}`;
+          }
+        }
+      }
+      if (!desktopOk) {
+        if (transportMode === "desktop" || desktopHardFail) {
+          yield {
+            kind: "blocked",
+            reason: `官方桌面端 Gemini.app 未能完成${transportMode === "desktop" ? "（当前为「仅桌面端」模式，不回退网页版）" : ""}：${desktopFailReason}。本次未消耗反重力额度。`,
+            pageId: null,
+            url: "",
+            channel: "desktop"
+          };
+          return;
+        }
+        fallbackReason = desktopFailReason;
+        yield { kind: "progress", text: `↩️ 官方桌面端暂不可用，自动回退到专属浏览器网页版：${desktopFailReason}\n` };
+      }
+    }
+
+    if (channel === "web") {
+    client = typeof clientFactory === "function"
       ? clientFactory({ serverUrl: mcpUrl })
       : new BrowserOsMcpClient({ serverUrl: mcpUrl });
 
@@ -3291,14 +3424,6 @@ export async function* executeWebGeminiDirect({
 
     // Step 3 & Step 4: Submit & poll (with bounded silent retry on fast boilerplate refusal inside same queue slot)
     const retryBudget = Math.max(0, Number(maxRefusalRetries) || 0);
-    let pageId = null;
-    let actualLabel = parseActualModelLabel("", modelName, thinkingLabel);
-    let finalBody = "";
-    let finalUrl = "";
-    let done = false;
-    let finalWebSearch = effectiveWebSearch;
-    let finalKeepHistory = effectiveKeepHistory;
-    let finalContinueUrl = resolvedContinueUrl;
 
     for (let attempt = 0; attempt <= retryBudget; attempt++) {
       const isRetry = attempt > 0;
@@ -3629,9 +3754,10 @@ export async function* executeWebGeminiDirect({
 
       break;
     }
+    }
 
     // Step 5: Close temporary tab cleanly when finalKeepHistory is false
-    if (!finalKeepHistory && pageId != null) {
+    if (channel === "web" && client && !finalKeepHistory && pageId != null) {
       try {
         await client.runScript(buildClosePageRunCode(pageId), { timeout: 10_000, signal });
       } catch {
@@ -3662,7 +3788,8 @@ export async function* executeWebGeminiDirect({
       keepHistory: finalKeepHistory,
       url: savedUrl,
       elapsedSec,
-      packStats: packResult?.stats || null
+      packStats: packResult?.stats || null,
+      channel
     });
     const latestUpdated = Boolean(resultFile && !isRefusal);
     const latestIndexFile = latestUpdated ? resolveLatestIndexPath(cwd) : "";
@@ -3670,8 +3797,8 @@ export async function* executeWebGeminiDirect({
     yield {
       kind: "progress",
       text: isRefusal
-        ? `⚠️ 网页版 ${actualLabel} 返回了疑似短时罐头拒答（耗时 ${elapsedSec} 秒），已跳过覆盖最新方案索引。\n`
-        : `✅ 网页版 ${actualLabel} 已完成输出（共 ${finalBody.length} 字 · 耗时 ${elapsedSec} 秒${verdict !== "UNKNOWN" ? ` · 判定 ${verdict}` : ""}）${resultFile ? "，已自动归档至本地" : ""}。\n`
+        ? `⚠️ ${channel === "desktop" ? "桌面端" : "网页版"} ${actualLabel} 返回了疑似短时罐头拒答（耗时 ${elapsedSec} 秒），已跳过覆盖最新方案索引。\n`
+        : `✅ ${channel === "desktop" ? "桌面端" : "网页版"} ${actualLabel} 已完成输出（共 ${finalBody.length} 字 · 耗时 ${elapsedSec} 秒${verdict !== "UNKNOWN" ? ` · 判定 ${verdict}` : ""}）${resultFile ? "，已自动归档至本地" : ""}。\n`
     };
 
     yield {
@@ -3688,7 +3815,9 @@ export async function* executeWebGeminiDirect({
       latestIndexFile,
       elapsedSec,
       waitedSec: queueSlot?.waitedMs ? Math.round(queueSlot.waitedMs / 1000) : 0,
-      packStats: packResult?.stats || null
+      packStats: packResult?.stats || null,
+      channel,
+      ...(fallbackReason ? { fallbackReason } : {})
     };
   } finally {
     if (slotGen) {

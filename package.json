@@ -12,6 +12,7 @@
     "./client": "./client.js",
     "./outsource": "./outsource.js",
     "./web-gemini-runner": "./web-gemini-runner.js",
+    "./gemini-desktop-driver": "./gemini-desktop-driver.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },

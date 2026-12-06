@@ -13,6 +13,8 @@ import {
   readLatestIndex,
   redactSecrets,
   executeWebGeminiDirect,
+  normalizeWebGeminiTransport,
+  describeWebGeminiChannel,
   fetchWebGeminiPage
 } from "./web-gemini-runner.js";
 
@@ -278,6 +280,7 @@ export function createOutsourceStore(options = {}) {
       attachProject: false,
       continueChat: false,
       lastChatUrl: "",
+      transport: "",
       updatedAt: 0,
       lastTriggeredAt: 0
     };
@@ -345,6 +348,12 @@ export function createOutsourceStore(options = {}) {
     if (patch.continueChat !== undefined) {
       next.continueChat = Boolean(patch.continueChat);
     }
+    if (patch.transport !== undefined) {
+      const rawTransport = String(patch.transport ?? "").trim();
+      const tr = rawTransport ? normalizeWebGeminiTransport(rawTransport) : "";
+      if (rawTransport && !tr) throw new Error(`不支持的通道：${patch.transport}（可选：auto / desktop / web）`);
+      next.transport = tr;
+    }
     if (patch.lastChatUrl !== undefined) {
       const rawUrl = String(patch.lastChatUrl ?? "").trim();
       if (rawUrl && !isValidGeminiAppUrl(rawUrl)) {
@@ -379,6 +388,7 @@ export function createOutsourceStore(options = {}) {
       attachProject: Boolean(eff.attachProject),
       continueChat: Boolean(eff.continueChat),
       lastChatUrl: String(eff.lastChatUrl || ""),
+      transport: String(eff.transport || ""),
       modelInfo: getWebGeminiModelInfo(eff.model),
       thinkingInfo: getWebGeminiThinkingInfo(eff.thinking),
       triggeredAt
@@ -395,6 +405,7 @@ export function createOutsourceStore(options = {}) {
       attachProject: Boolean(eff.attachProject),
       continueChat: Boolean(eff.continueChat),
       lastChatUrl: String(eff.lastChatUrl || ""),
+      transport: String(eff.transport || ""),
       updatedAt: triggeredAt,
       lastTriggeredAt: triggeredAt
     };
@@ -1112,6 +1123,7 @@ function buildApiPayload(sessionId, state, browser, latestSummary = null) {
       attachProject: Boolean(state.attachProject),
       continueChat: Boolean(state.continueChat),
       lastChatUrl: String(state.lastChatUrl || ""),
+      transport: String(state.transport || ""),
       updatedAt: state.updatedAt || 0,
       lastTriggeredAt: state.lastTriggeredAt || 0
     },
@@ -1224,6 +1236,7 @@ function formatStatusReply(st, browser, latestIdx = null) {
   return [
     `### 双池切换状态`,
     `- 当前通道：${channelText}`,
+    `- 执行通道：${st.transport === "desktop" ? "仅官方桌面端 Gemini.app（不回退）" : st.transport === "web" ? "仅专属浏览器网页版" : "自动（官方桌面端 Gemini.app 优先，网页版备用）"}（切换：\`/web-gemini transport=desktop|web|auto\`）`,
     `- 专属浏览器（BrowserOS neo）：${browser.connected ? `🟢 已连接（${browser.host}:${browser.port}）` : `⚪ 未连接（${browser.host}:${browser.port}）`}`,
     `- 开关：角色=${r.label} · ${st.onceOnly ? "仅本次生效" : "持续生效"} · ${st.keepHistory ? "保留网页记录" : "无痕临时对话"} · ${st.attachProject ? "附带当前项目" : "项目按需自动附带"} · 续聊=${st.continueChat ? "开启" : "关闭"}${continueLine}`,
     `<!-- ${tag} -->`
@@ -1391,6 +1404,28 @@ export async function handleWebGeminiCommand(rawInput, sessionId, store, writeLo
       if (!r) return { kind: "error", text: `不支持的角色：\`${nextTok}\`（可选：none / research / plan / review）。` };
       patch.role = r;
       i += 1;
+      hasChange = true;
+      continue;
+    }
+    if (lower.startsWith("transport=") || lower.startsWith("channel=") || lower.startsWith("通道=")) {
+      const rawTr = lower.slice(lower.indexOf("=") + 1);
+      const tr = normalizeWebGeminiTransport(rawTr);
+      if (!tr) return { kind: "error", text: `不支持的通道：\`${tok}\`（可选：auto / desktop / web）。` };
+      patch.transport = tr;
+      hasChange = true;
+      continue;
+    }
+    if ((lower === "transport" || lower === "channel" || lower === "通道") && nextTok) {
+      const tr = normalizeWebGeminiTransport(nextTok);
+      if (!tr) return { kind: "error", text: `不支持的通道：\`${nextTok}\`（可选：auto / desktop / web）。` };
+      patch.transport = tr;
+      i += 1;
+      hasChange = true;
+      continue;
+    }
+    if (lower === "desktop" || lower === "桌面" || lower === "桌面端") {
+      patch.transport = "desktop";
+      if (!explicitEnabled) patch.enabled = true;
       hasChange = true;
       continue;
     }
