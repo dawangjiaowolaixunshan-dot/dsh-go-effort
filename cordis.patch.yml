@@ -1,0 +1,21 @@
+# dsh-go-effort bundle patch
+- insert:
+    - id: dsh-go-effort
+      name: "dsh-go-effort"
+      config:
+        enabled: true
+        providerId: "00-effort-direct"
+        providerName: "★ 思考强度直选"
+        sourceProviders:
+          - antigravity
+        pinModels:
+          - gemini-4-neon
+          - gemini-4-carbon
+          - gemini-4-hydrogen
+        patchOriginalCatalog: true
+        labelStyle: "zh"
+        autoCompactWindow: 400000
+        showQuotaInGroupName: true
+        mdRoots:
+          - "/Users/leidai/Documents/dsh调优"
+          - "/Users/leidai/Documents"
