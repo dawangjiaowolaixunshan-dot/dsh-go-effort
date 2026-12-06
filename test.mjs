@@ -1,9 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 import {
   apply,
@@ -23,11 +25,21 @@ import {
 } from "./index.js";
 import {
   packProjectMaterials,
+  packReviewMaterials,
   parseMcpResponseBody,
   extractMarkedJsonFromRunResult,
   shouldAttachProjectContext,
   cleanExtractedGeminiBody,
-  stripHtmlToCleanText
+  stripHtmlToCleanText,
+  normalizeWebGeminiRole,
+  wrapPromptWithRole,
+  extractReviewVerdict,
+  formatMarkdownCodeFence,
+  readLatestIndex,
+  updateLatestIndex,
+  archiveWebGeminiResult,
+  buildSetupAndSendRunCode,
+  isValidGeminiAppUrl
 } from "./web-gemini-runner.js";
 
 test("encode and decode effort model ids cleanly", () => {
@@ -561,5 +573,495 @@ test("client.js registers dual composer slots cleanly in module loader sandbox",
   });
   const names = registeredSlots.map((s) => s.name);
   assert.deepEqual(names, ["conversation.input.right", "conversation.input.model.options"]);
+
+  // Render component functions in sandbox to verify v0.7.0 preset/continue/handover nodes construct cleanly
+  const createEl = (type, props, ...children) => ({ type, props: props || {}, children });
+  let pillComp = null;
+  let optComp = null;
+  const fakeDoc2 = {
+    head: { appendChild() {} },
+    body: {},
+    getElementById() { return null; },
+    createElement() { return { id: "", textContent: "" }; },
+    addEventListener() {},
+    removeEventListener() {},
+    querySelectorAll() { return []; }
+  };
+  const sandbox2 = {
+    console,
+    document: fakeDoc2,
+    window: {
+      location: { pathname: "/session-demo12345", search: "", hash: "" },
+      innerWidth: 1200,
+      innerHeight: 800,
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent() {},
+      __ModuleLoader__: {
+        load({ factory }) {
+          const mod = factory((id) => {
+            if (id === "react") {
+              return {
+                Fragment: "Fragment",
+                createElement: createEl,
+                useState: (v) => [typeof v === "function" ? v() : v, () => {}],
+                useEffect: () => {},
+                useRef: (v) => ({ current: v }),
+                useCallback: (fn) => fn
+              };
+            }
+            if (id === "react-dom") return { createPortal: (node) => node };
+            throw new Error(`unexpected require: ${id}`);
+          });
+          mod.apply({
+            slots: {
+              inject(_slotName, fn) { return fn(); },
+              register(meta, comp) {
+                if (meta.id === "dge-web-gemini-pill") pillComp = comp;
+                if (meta.id === "dge-web-gemini-option") optComp = comp;
+                return () => {};
+              }
+            }
+          });
+        }
+      }
+    }
+  };
+  vm.runInNewContext(clientCode, sandbox2, { filename: "client.js" });
+  assert.equal(typeof pillComp, "function");
+  assert.equal(typeof optComp, "function");
+  const pillTree = pillComp({ sessionId: "session-demo12345" });
+  const optTree = optComp({ sessionId: "session-demo12345" });
+  assert.ok(pillTree && optTree);
+
   if (typeof cleanup === "function") cleanup();
+});
+
+test("role prompt wrapping and review verdict extraction cover PASS/BLOCK/UNKNOWN", () => {
+  assert.equal(normalizeWebGeminiRole("plan"), "plan");
+  assert.equal(normalizeWebGeminiRole("调研"), "research");
+  assert.equal(normalizeWebGeminiRole("审稿"), "review");
+  assert.equal(normalizeWebGeminiRole("free"), "none");
+  assert.equal(normalizeWebGeminiRole("invalid-role"), null);
+
+  const researchPrompt = wrapPromptWithRole("调研 Node 22 sqlite", "research");
+  assert.match(researchPrompt, /联网深度调研顾问/);
+  assert.match(researchPrompt, /调研 Node 22 sqlite/);
+
+  const planPrompt = wrapPromptWithRole("设计缓存层", "plan");
+  assert.match(planPrompt, /总设计师/);
+  assert.match(planPrompt, /涉及文件清单/);
+  assert.match(planPrompt, /验收测试命令/);
+
+  const reviewPrompt = wrapPromptWithRole("复核代码", "review");
+  assert.match(reviewPrompt, /VERDICT: PASS/);
+  assert.match(reviewPrompt, /VERDICT: BLOCK/);
+
+  const noneWithFiles = wrapPromptWithRole("帮我修复一下这个 bug", "none", { hasAttachedMaterials: true });
+  assert.match(noneWithFiles, /由本地工程师负责代码落地/);
+  assert.equal(wrapPromptWithRole("今天天气不错", "none", { hasAttachedMaterials: false }), "今天天气不错");
+
+  assert.equal(extractReviewVerdict("开头说明\n**VERDICT: PASS**\n细节"), "PASS");
+  assert.equal(extractReviewVerdict("问题清单...\n`VERDICT: BLOCK`\n请修复"), "BLOCK");
+  assert.equal(extractReviewVerdict("## 审稿结论：通过\n无问题"), "PASS");
+  assert.equal(extractReviewVerdict("最终判定：打回\n存在 P0 漏洞"), "BLOCK");
+  assert.equal(extractReviewVerdict("普通分析内容，没有明确结论"), "UNKNOWN");
+});
+
+test("dynamic markdown fences, enhanced secret redaction, hidden whitelist, and >10 upload warning", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wg-sec-"));
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wg-sec-out-"));
+  try {
+    fs.writeFileSync(
+      path.join(tmpDir, "nested.md"),
+      "示例：\n```js\nconsole.log(1);\n```\n四反引号：\n````md\nnested\n````\n五反引号：\n`````txt\nhi\n`````\n",
+      "utf8"
+    );
+    fs.writeFileSync(path.join(tmpDir, "prod.env"), "DB_PASS=secret_prod_123", "utf8");
+    fs.writeFileSync(path.join(tmpDir, "local.env"), "TOKEN=secret_local_456", "utf8");
+    fs.writeFileSync(path.join(tmpDir, ".env.example"), "PORT=3000\nAPI_KEY=replace_me", "utf8");
+    fs.writeFileSync(path.join(tmpDir, ".env.template"), "HOST=127.0.0.1", "utf8");
+    fs.writeFileSync(path.join(tmpDir, ".gitignore"), "node_modules/\n*.log\n", "utf8");
+    fs.writeFileSync(path.join(tmpDir, ".dockerignore"), ".git\n", "utf8");
+    fs.writeFileSync(
+      path.join(tmpDir, "secrets.txt"),
+      [
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA123456\n-----END RSA PRIVATE KEY-----",
+        "aws=AKIAIOSFODNN7EXAMPLE",
+        "dsn=postgres://dbuser:SuperPass99@db.internal:5432/appdb"
+      ].join("\n"),
+      "utf8"
+    );
+
+    const fence = formatMarkdownCodeFence("````\ncode\n````", "md");
+    assert.ok(fence.startsWith("`````md\n"));
+    assert.ok(fence.endsWith("\n`````"));
+
+    const packed = packProjectMaterials({ targets: [tmpDir], cwd: tmpDir, title: "Sec", archiveRoot: outDir });
+    const bundle = fs.readFileSync(packed.bundlePath, "utf8");
+    assert.doesNotMatch(bundle, /secret_prod_123/);
+    assert.doesNotMatch(bundle, /secret_local_456/);
+    assert.match(bundle, /replace_me/);
+    assert.match(bundle, /HOST=127\.0\.0\.1/);
+    assert.match(bundle, /node_modules\//);
+    assert.match(bundle, /`\.gitignore`/);
+    assert.match(bundle, /`\.dockerignore`/);
+    assert.match(bundle, /\[已脱敏_私钥块\]/);
+    assert.match(bundle, /\[已脱敏_AWS访问密钥\]/);
+    assert.match(bundle, /postgres:\/\/dbuser:\[已脱敏_密码\]@db\.internal:5432\/appdb/);
+    assert.doesNotMatch(bundle, /SuperPass99/);
+    assert.match(bundle, /``````md/);
+
+    // Explicit 11 attachments should trigger warnings
+    const extraTargets = [path.join(tmpDir, "nested.md")];
+    for (let i = 1; i <= 11; i++) {
+      const p = path.join(tmpDir, `img-${i}.png`);
+      fs.writeFileSync(p, Buffer.from([0x89, 0x50, 0x4e, 0x47, i]));
+      extraTargets.push(p);
+    }
+    const packedMany = packProjectMaterials({ targets: extraTargets, cwd: tmpDir, title: "Many", archiveRoot: outDir });
+    assert.equal(packedMany.uploadFiles.length, 12);
+    assert.ok(Array.isArray(packedMany.stats.warnings) && packedMany.stats.warnings.length >= 1);
+    assert.match(packedMany.stats.warnings[0], /超过建议上限 10 个/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test("packReviewMaterials collects git diff/status + plan/receipt/testSummary and falls back cleanly on non-git dirs", () => {
+  const gitDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wg-git-"));
+  const nonGitDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wg-nongit-"));
+  try {
+    execFileSync("git", ["init", "-b", "main"], { cwd: gitDir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: gitDir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: gitDir, stdio: "ignore" });
+    fs.writeFileSync(path.join(gitDir, "app.js"), "export const v = 1;\n", "utf8");
+    execFileSync("git", ["add", "app.js"], { cwd: gitDir, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: gitDir, stdio: "ignore" });
+
+    // Staged change + unstaged change with secret + plan & receipt
+    fs.writeFileSync(path.join(gitDir, "staged.js"), "export const s = 2;\n", "utf8");
+    execFileSync("git", ["add", "staged.js"], { cwd: gitDir, stdio: "ignore" });
+    fs.writeFileSync(path.join(gitDir, "app.js"), "export const v = 2;\nconst ak = 'AKIAIOSFODNN7EXAMPLE';\n", "utf8");
+
+    const archiveDir = path.join(gitDir, "双子星外包成果");
+    fs.mkdirSync(archiveDir, { recursive: true });
+    const planFile = path.join(archiveDir, "20261206_plan_03_双子星成品.md");
+    fs.writeFileSync(planFile, "# 规划方案\n1. 修改 app.js\n", "utf8");
+    updateLatestIndex(gitDir, {
+      role: "plan",
+      title: "规划",
+      resultFile: planFile,
+      actualLabel: "Carbon 高",
+      charCount: 20
+    });
+    fs.writeFileSync(path.join(archiveDir, "最新施工回执.md"), "# 施工回执\n已修改 app.js\n", "utf8");
+
+    const revPack = packReviewMaterials({
+      cwd: gitDir,
+      title: "复核",
+      testSummary: "✔ all 12 tests passed"
+    });
+    assert.equal(revPack.stats.isGitRepo, true);
+    assert.ok(revPack.stats.changedCount >= 2);
+    assert.ok(revPack.stats.diffBytes > 0);
+    assert.equal(revPack.stats.includedPlan, true);
+    assert.equal(revPack.stats.includedReceipt, true);
+    assert.equal(revPack.stats.includedTestSummary, true);
+    const revContent = fs.readFileSync(revPack.bundlePath, "utf8");
+    assert.match(revContent, /\[已脱敏_AWS访问密钥\]/);
+    assert.doesNotMatch(revContent, /AKIAIOSFODNN7EXAMPLE/);
+    assert.match(revContent, /已修改 app\.js/);
+    assert.match(revContent, /all 12 tests passed/);
+
+    // Non-Git directory fallback
+    fs.writeFileSync(path.join(nonGitDir, "draft.md"), "# 方案草稿\n正文内容", "utf8");
+    const nonGitPack = packReviewMaterials({ cwd: nonGitDir, title: "文档复核" });
+    assert.equal(nonGitPack.stats.isGitRepo, false);
+    const nonGitContent = fs.readFileSync(nonGitPack.bundlePath, "utf8");
+    assert.match(nonGitContent, /非 Git 仓库，已降级为最近修改文件快照/);
+    assert.match(nonGitContent, /方案草稿/);
+  } finally {
+    fs.rmSync(gitDir, { recursive: true, force: true });
+    fs.rmSync(nonGitDir, { recursive: true, force: true });
+  }
+});
+
+test("LATEST.json updates byRole and preserves lastChatUrl across roles", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wg-latest-"));
+  try {
+    const planFile = archiveWebGeminiResult({
+      cwd: tmpDir,
+      title: "架构规划",
+      promptText: "设计架构",
+      body: "这是架构规划正文",
+      role: "plan",
+      actualModel: "Carbon 高",
+      webSearch: false,
+      keepHistory: true,
+      url: "https://gemini.google.com/app/chat001",
+      elapsedSec: 5
+    });
+    assert.ok(fs.existsSync(planFile));
+
+    const revFile = archiveWebGeminiResult({
+      cwd: tmpDir,
+      title: "复核",
+      promptText: "复核",
+      body: "VERDICT: PASS\n复核通过",
+      role: "review",
+      actualModel: "Carbon 高",
+      webSearch: false,
+      keepHistory: false,
+      url: "",
+      elapsedSec: 3
+    });
+    assert.ok(fs.existsSync(revFile));
+
+    const idx = readLatestIndex(tmpDir);
+    assert.equal(idx.version, 1);
+    assert.equal(idx.latest.role, "review");
+    assert.equal(idx.latest.verdict, "PASS");
+    assert.equal(idx.byRole.plan.resultFile, planFile);
+    assert.equal(idx.byRole.review.resultFile, revFile);
+    assert.equal(idx.lastChatUrl, "https://gemini.google.com/app/chat001");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("installOutsourcePreStepHook injects minimal one-shot path handover note when switching back to AGY", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wg-handover-"));
+  try {
+    const store = createOutsourceStore({
+      probeFn: async (host, port) => ({ connected: true, host, port, checkedAt: Date.now() })
+    });
+    const queue = createDirectTurnQueue();
+    let preStepHandler = null;
+    let llmStreamHandler = null;
+    const fakeCtx = {
+      on(evt, fn) {
+        if (evt === "agent/pre-step") preStepHandler = fn;
+        if (evt === "llm/stream") llmStreamHandler = fn;
+        return () => {};
+      }
+    };
+
+    const bigBody = "规划详文：".repeat(300) + "\n结尾标记";
+    const resultFile = path.join(tmpDir, "03_双子星成品.md");
+    fs.writeFileSync(resultFile, bigBody, "utf8");
+
+    installOutsourcePreStepHook(fakeCtx, store, () => {}, queue);
+    let capturedTestSummary = "";
+    installOutsourceLlmStreamHook(fakeCtx, store, queue, {
+      async *executeRunner(args) {
+        capturedTestSummary = args.testSummary || "";
+        yield {
+          kind: "done",
+          body: bigBody,
+          role: "review",
+          verdict: "PASS",
+          actualLabel: "Carbon 高",
+          url: "https://gemini.google.com/app/thread99",
+          resultFile,
+          elapsedSec: 4
+        };
+      }
+    });
+
+    store.update("sess-ho", { enabled: true, role: "review", model: "carbon", thinking: "high", onceOnly: true });
+    const toolMsg = { role: "tool", content: "PASS 10 tests, 0 failed" };
+    const u1 = { id: "u1", role: "user", content: [{ type: "text", text: "复核改动" }], source: { kind: "user" } };
+    await preStepHandler(
+      { step: 1, agent: { session: { id: "sess-ho", header: { cwd: tmpDir } } }, messages: [toolMsg, u1] },
+      async () => ({ kind: "accept", messages: [u1] })
+    );
+    const s1 = llmStreamHandler({ sessionId: "sess-ho", messages: [u1] }, () => (async function* () {})());
+    for await (const _ of s1) {}
+    assert.match(capturedTestSummary, /PASS 10 tests/);
+
+    // Now enabled auto-reset to false (back to AGY). Next user message receives 2-line handover note ONCE.
+    const u2 = { id: "u2", role: "user", content: [{ type: "text", text: "按结果继续" }], source: { kind: "user" } };
+    const res2 = await preStepHandler(
+      { step: 1, agent: { session: { id: "sess-ho", header: { cwd: tmpDir } } }, messages: [u2] },
+      async () => ({ kind: "accept", messages: [u2] })
+    );
+    const injectedText = res2.messages[0].content[0].text;
+    assert.match(injectedText, /【网页双子星交接便签】/);
+    assert.ok(injectedText.includes(resultFile));
+    assert.match(injectedText, /结论：PASS/);
+    assert.doesNotMatch(injectedText, /结尾标记/);
+
+    // Third turn should NOT repeat handover note
+    const u3 = { id: "u3", role: "user", content: "普通追问", source: { kind: "user" } };
+    const res3 = await preStepHandler(
+      { step: 1, agent: { session: { id: "sess-ho", header: { cwd: tmpDir } } }, messages: [u3] },
+      async () => ({ kind: "accept", messages: [u3] })
+    );
+    assert.equal(res3.messages[0].content, "普通追问");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("buildSetupAndSendRunCode validates continueUrl, skips temp chat, and preserves baselineCount", () => {
+  assert.equal(isValidGeminiAppUrl("https://gemini.google.com/app/abc123_xyz"), true);
+  assert.equal(isValidGeminiAppUrl("https://evil.example.com/app/abc123"), false);
+  assert.equal(isValidGeminiAppUrl("javascript:alert(1)"), false);
+
+  assert.throws(() => {
+    buildSetupAndSendRunCode({ continueUrl: "https://evil.example.com/steal", promptText: "hi" });
+  }, /非法的 Gemini 续聊链接/);
+
+  const code = buildSetupAndSendRunCode({
+    continueUrl: "https://gemini.google.com/app/abc123_xyz",
+    keepHistory: false,
+    promptText: "继续追问"
+  });
+  assert.match(code, /"continueUrl":"https:\/\/gemini\.google\.com\/app\/abc123_xyz"/);
+  assert.match(code, /!CFG\.keepHistory && !CFG\.continueUrl/);
+  assert.match(code, /document\.querySelectorAll\("message-content"\)\.length/);
+});
+
+test("/web alias, role presets, shorthand ch, space toggles, latest, continue, and HTTP v0.7.0 payload work cleanly", async () => {
+  const registeredCommands = new Map();
+  const fakeCtx = {
+    llm: {
+      listProviders: () => [],
+      registerAdapter: () => ({ dispose() {} })
+    },
+    commands: {
+      register(def) {
+        registeredCommands.set(def.name, def);
+        return () => registeredCommands.delete(def.name);
+      }
+    },
+    effect() {}
+  };
+  apply(fakeCtx, { enabled: true });
+  assert.ok(registeredCommands.has("web"));
+  assert.ok(registeredCommands.has("web-gemini"));
+  assert.equal(registeredCommands.get("web").handler, registeredCommands.get("web-gemini").handler);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wg-cmd-"));
+  const store = createOutsourceStore({
+    probeFn: async (host, port) => ({ connected: true, host, port, checkedAt: Date.now() })
+  });
+  const server = http.createServer((req, res) => {
+    void handleOutsourceHttpRequest(req, res, store, () => {}, { resolveCwdFn: () => tmpDir });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+
+  try {
+    const planRes = await handleWebGeminiCommand("plan", "s-cmd", store, () => {}, { cwd: tmpDir });
+    assert.equal(planRes.kind, "success");
+    assert.equal(store.getRaw("s-cmd").role, "plan");
+    assert.equal(store.getRaw("s-cmd").model, "carbon");
+    assert.equal(store.getRaw("s-cmd").thinking, "high");
+    assert.equal(store.getRaw("s-cmd").attachProject, true);
+
+    const resRes = await handleWebGeminiCommand("research", "s-cmd", store, () => {}, { cwd: tmpDir });
+    assert.equal(resRes.kind, "success");
+    assert.equal(store.getRaw("s-cmd").role, "research");
+    assert.equal(store.getRaw("s-cmd").webSearch, true);
+
+    const shortRes = await handleWebGeminiCommand("ch search on proj off keep on once off continue on", "s-cmd", store, () => {}, { cwd: tmpDir });
+    assert.equal(shortRes.kind, "success");
+    const st = store.getRaw("s-cmd");
+    assert.equal(st.model, "carbon");
+    assert.equal(st.thinking, "high");
+    assert.equal(st.webSearch, true);
+    assert.equal(st.attachProject, false);
+    assert.equal(st.keepHistory, true);
+    assert.equal(st.onceOnly, false);
+    assert.equal(st.continueChat, true);
+
+    const planPath = path.join(tmpDir, "03_双子星成品.md");
+    fs.writeFileSync(planPath, "# 方案\n内容", "utf8");
+    updateLatestIndex(tmpDir, {
+      role: "plan",
+      title: "方案",
+      resultFile: planPath,
+      url: "https://gemini.google.com/app/demo777",
+      actualLabel: "Carbon 高",
+      charCount: 10
+    });
+
+    const latestRes = await handleWebGeminiCommand("latest", "s-cmd", store, () => {}, { cwd: tmpDir });
+    assert.equal(latestRes.kind, "success");
+    assert.match(latestRes.text, /LATEST\.json/);
+    assert.match(latestRes.text, /demo777/);
+
+    const httpGet = await fetch(`http://127.0.0.1:${port}/api/dsh-go-effort/outsource?sessionId=s-cmd`);
+    const httpJson = await httpGet.json();
+    assert.equal(httpJson.version, "0.7.0");
+    assert.equal(httpJson.roles.length, 4);
+    assert.equal(httpJson.latest.lastChatUrl, "https://gemini.google.com/app/demo777");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("web-gemini-cli.mjs supports --help, --version, --dry-run --json, and --latest --json with compact stdout", () => {
+  const cliPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "web-gemini-cli.mjs");
+  const verOut = execFileSync(process.execPath, [cliPath, "--version"], { encoding: "utf8" }).trim();
+  assert.equal(verOut, "0.7.0");
+
+  const helpOut = execFileSync(process.execPath, [cliPath, "--help"], { encoding: "utf8" });
+  assert.match(helpOut, /web-gemini-cli v0\.7\.0/);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wg-cli-"));
+  try {
+    const sampleFile = path.join(tmpDir, "demo.js");
+    fs.writeFileSync(sampleFile, "export const x = 'SECRET_KEY=sk-1234567890abcdefghijklmno';\n".repeat(40), "utf8");
+
+    const dryRaw = execFileSync(
+      process.execPath,
+      [
+        cliPath,
+        "--role", "plan",
+        "--files", sampleFile,
+        "--instruction", "请制定重构计划",
+        "--cwd", tmpDir,
+        "--dry-run",
+        "--json"
+      ],
+      { encoding: "utf8" }
+    );
+    const dryJson = JSON.parse(dryRaw);
+    assert.equal(dryJson.status, "dry-run");
+    assert.equal(dryJson.role, "plan");
+    assert.equal(dryJson.model, "carbon");
+    assert.equal(dryJson.thinking, "high");
+    assert.equal(dryJson.uploadFiles.length, 1);
+    assert.ok(dryJson.preview.length <= 305);
+    assert.doesNotMatch(dryRaw, /sk-1234567890/);
+
+    const resFile = path.join(tmpDir, "03_双子星成品.md");
+    fs.writeFileSync(resFile, "长正文".repeat(1000), "utf8");
+    updateLatestIndex(tmpDir, {
+      role: "plan",
+      title: "cli-test",
+      resultFile: resFile,
+      body: "长正文".repeat(1000),
+      actualLabel: "Carbon 高",
+      charCount: 3000
+    });
+
+    const latestRaw = execFileSync(
+      process.execPath,
+      [cliPath, "--latest", "--cwd", tmpDir, "--json"],
+      { encoding: "utf8" }
+    );
+    const latestJson = JSON.parse(latestRaw);
+    assert.equal(latestJson.status, "ok");
+    assert.equal(latestJson.latest.resultFile, resFile);
+    assert.ok(latestJson.latest.preview.length <= 305);
+    assert.ok(latestRaw.length < 2500, "stdout must remain compact and never dump full multi-KB body");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

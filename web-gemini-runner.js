@@ -249,7 +249,7 @@ export function extractReviewVerdict(bodyText) {
 
   const lineMatches = [
     ...cleaned.matchAll(
-      /(?:^|\n)\s*(?:[#>*-]+\s*)?(?:最终)?(?:判定|结论|审稿结论|复核结论|审核结论)\s*[:：]\s*(PASS|BLOCK|通过|打回|不通过|驳回|拒绝)\b/gi
+      /(?:^|\n)\s*(?:[#>*-]+\s*)?(?:最终)?(?:判定|结论|审稿结论|复核结论|审核结论)\s*[:：]\s*(PASS|BLOCK|通过|打回|不通过|驳回|拒绝)(?![A-Za-z0-9_])/gi
     )
   ];
   if (lineMatches.length > 0) {
@@ -304,7 +304,15 @@ function looksLikeTextFile(filePath) {
   const base = path.basename(filePath).toLowerCase();
   const ext = path.extname(filePath).toLowerCase();
   if (SKIP_LOCK_FILES.has(base)) return false;
-  if (TEXT_EXTS.has(ext) || ALLOWED_HIDDEN_FILES.has(base) || base === "makefile" || base === "dockerfile" || base === "readme" || base === "license") {
+  if (
+    TEXT_EXTS.has(ext) ||
+    ALLOWED_HIDDEN_FILES.has(base) ||
+    SAFE_ENV_TEMPLATE_RE.test(base) ||
+    base === "makefile" ||
+    base === "dockerfile" ||
+    base === "readme" ||
+    base === "license"
+  ) {
     return true;
   }
   if (DIRECT_FILE_EXTS.has(ext)) return false;
@@ -478,10 +486,10 @@ export function packProjectMaterials({
       return;
     }
     if (isExplicitSingleFile && DIRECT_FILE_EXTS.has(ext)) {
-      if (directFiles.length < 6) {
+      if (directFiles.length < 20) {
         directFiles.push(real);
       } else {
-        skipped.push({ path: real, reason: "直传附件超过 6 个上限" });
+        skipped.push({ path: real, reason: "直传附件超过 20 个上限" });
       }
       return;
     }
@@ -532,7 +540,8 @@ export function packProjectMaterials({
             if (
               ent.name.startsWith(".") &&
               !ent.name.endsWith(".md") &&
-              !ALLOWED_HIDDEN_FILES.has(ent.name.toLowerCase())
+              !ALLOWED_HIDDEN_FILES.has(ent.name.toLowerCase()) &&
+              !SAFE_ENV_TEMPLATE_RE.test(ent.name)
             ) {
               continue;
             }
@@ -545,7 +554,11 @@ export function packProjectMaterials({
   }
 
   // Deduplicate twin .docx copies (e.g. marked-up review vs clean final) and root .md/.docx pairs
-  const relOf = (fp) => (cwd ? path.relative(cwd, fp) || path.basename(fp) : fp);
+  const realCwd = (() => {
+    if (!cwd) return "";
+    try { return fs.realpathSync(cwd); } catch { return path.resolve(cwd); }
+  })();
+  const relOf = (fp) => (realCwd ? path.relative(realCwd, fp) || path.basename(fp) : fp);
   const rootMdStems = new Set(
     candidates
       .filter((c) => c.kind === "text" && path.extname(c.path).toLowerCase() === ".md" && !relOf(c.path).includes(path.sep))
@@ -871,8 +884,8 @@ export function packReviewMaterials({
       return;
     }
     if (DIRECT_FILE_EXTS.has(ext) && sourceTag === "extra") {
-      if (directFiles.length < 6) directFiles.push(real);
-      else skipped.push({ path: real, reason: "直传附件超过 6 个上限" });
+      if (directFiles.length < 20) directFiles.push(real);
+      else skipped.push({ path: real, reason: "直传附件超过 20 个上限" });
       return;
     }
     if (!looksLikeTextFile(real)) {
@@ -963,7 +976,12 @@ export function packReviewMaterials({
             skipped.push({ path: path.join(dir, ent.name), reason: "敏感文件名自动拦截" });
             continue;
           }
-          if (ent.name.startsWith(".") && !ent.name.endsWith(".md") && !ALLOWED_HIDDEN_FILES.has(ent.name.toLowerCase())) {
+          if (
+            ent.name.startsWith(".") &&
+            !ent.name.endsWith(".md") &&
+            !ALLOWED_HIDDEN_FILES.has(ent.name.toLowerCase()) &&
+            !SAFE_ENV_TEMPLATE_RE.test(ent.name)
+          ) {
             continue;
           }
           const full = path.join(dir, ent.name);
@@ -990,7 +1008,11 @@ export function packReviewMaterials({
     tryQueueCandidate(abs, "extra");
   }
 
-  const relOf = (fp) => (resolvedCwd ? path.relative(resolvedCwd, fp) || path.basename(fp) : fp);
+  const realCwd = (() => {
+    if (!resolvedCwd) return "";
+    try { return fs.realpathSync(resolvedCwd); } catch { return resolvedCwd; }
+  })();
+  const relOf = (fp) => (realCwd ? path.relative(realCwd, fp) || path.basename(fp) : fp);
 
   const resolvedPlanPath = latestPlanPath
     || readLatestIndex(resolvedCwd, archiveRoot)?.byRole?.plan?.resultFile
