@@ -341,9 +341,27 @@ export async function* runGeminiDesktop({
     }
     return normalizeWindowState(raw);
   };
+  // 点击：界面动画期间令牌可能被拒（element_outside_target_window 等），重读最新快照按「角色+标题」重新定位后重试
   const press = async (st, el) => {
     if (!el?.element_token) throw new Error("控件缺少 element_token");
-    return cua("click", { element_token: el.element_token, delivery_mode: "background" }, { timeoutMs: 20_000 });
+    let target = el;
+    let lastErr = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const res = await cua("click", { element_token: target.element_token, delivery_mode: "background" }, { timeoutMs: 20_000 });
+        if (res?.effect === "refused" || res?.status === "refused") throw new Error(`点击被拒：${res?.code || res?.refusal?.code || "未知"}`);
+        return res;
+      } catch (err) {
+        if (signal?.aborted && !cleaning) throw err;
+        lastErr = err;
+        await sleep(900);
+        const fresh = await readState();
+        const again = fresh.els.find((e) => e.role === el.role && elLabel(e) === elLabel(el) && e.element_token);
+        if (!again) break;
+        target = again;
+      }
+    }
+    throw lastErr || new Error("点击失败");
   };
   const settle = (ms = 900) => sleep(ms, signal);
 
@@ -380,7 +398,8 @@ export async function* runGeminiDesktop({
     }
     const finalText = buildInlinePrompt(promptText, plan.blocks);
     if (plan.blocks.length) {
-      yield { kind: "progress", text: `📎 桌面端无法纯后台上传文件，已将 ${plan.blocks.length} 份纯文本材料（约 ${Math.round(plan.totalChars / 1000)}K 字符）清晰标注后内联到消息中。\n` };
+      const sizeText = plan.totalChars >= 1000 ? `约 ${(plan.totalChars / 1000).toFixed(1).replace(/\.0$/, "")}K 字符` : `${plan.totalChars} 字符`;
+      yield { kind: "progress", text: `📎 桌面端无法纯后台上传文件，已将 ${plan.blocks.length} 份纯文本材料（${sizeText}）清晰标注后内联到消息中。\n` };
     }
 
     // 1. 定位主窗口
@@ -507,9 +526,9 @@ export async function* runGeminiDesktop({
     await settle(900);
     st = await readState();
     input = findInputArea(st.els);
-    const written = norm(input?.value ?? "");
-    const expectNorm = norm(finalText);
-    if (!written || (written.length < expectNorm.length * 0.98 && written.slice(0, 200) !== expectNorm.slice(0, 200))) {
+    const written = norm(input?.value ?? "").replace(/\r\n/g, "\n");
+    const expectNorm = norm(finalText).replace(/\r\n/g, "\n");
+    if (!written || written.length < expectNorm.length * 0.98 || written.slice(0, 200) !== expectNorm.slice(0, 200)) {
       yield fail(`输入框回读与写入内容不一致（写入 ${expectNorm.length} 字，回读 ${written.length} 字），已放弃发送`);
       return;
     }

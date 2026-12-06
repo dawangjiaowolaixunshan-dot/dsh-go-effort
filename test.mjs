@@ -2099,6 +2099,10 @@ function makeFakeGeminiApp(opts = {}) {
       }
       case "click": {
         const t = args.element_token;
+        if (opts.failFirstModelClick && t === "s0:model" && !app.failedOnce) {
+          app.failedOnce = true;
+          throw new Error('cua-driver click 失败：{"code":"element_outside_target_window"}');
+        }
         if (t === "s0:new") {
           app.turns = [];
           app.temp = false;
@@ -2285,6 +2289,29 @@ test("runGeminiDesktop 收起弹出层：Esc 无效时改点模型按钮收起�
   assert.equal(app.popover, null, "不得残留弹出菜单");
   assert.equal(app.model, "Neon");
   assert.equal(app.thinking, "低");
+});
+
+test("runGeminiDesktop 点击偶发被拒（element_outside_target_window）时重读快照重试", async () => {
+  const app = makeFakeGeminiApp({ failFirstModelClick: true });
+  const r = await collectDesktop(runGeminiDesktop({ promptText: "你好", model: "carbon", thinking: "high", execCua: app.execCua, platform: "darwin", ...fastDriverOpts }));
+  assert.equal(app.failedOnce, true);
+  assert.equal(r.result.ok, true);
+  assert.equal(app.model, "Carbon");
+});
+
+test("runGeminiDesktop 输入框静默截断（前200字相同但总长度不足98%）时拒绝发送并建议回退", async () => {
+  const longPrompt = "A".repeat(400) + "TAIL";
+  const app = makeFakeGeminiApp();
+  const wrapped = async (tool, args, opts) => {
+    if (tool === "set_value") {
+      return app.execCua(tool, { ...args, value: String(args.value || "").slice(0, 250) }, opts);
+    }
+    return app.execCua(tool, args, opts);
+  };
+  const r = await collectDesktop(runGeminiDesktop({ promptText: longPrompt, model: "neon", thinking: "low", execCua: wrapped, platform: "darwin", ...fastDriverOpts }));
+  assert.equal(r.result.ok, false);
+  assert.equal(r.result.fallbackToWeb, true);
+  assert.match(r.result.reason, /回读与写入内容不一致/);
 });
 
 test("runGeminiDesktop 模型已匹配时不乱点选择器；auto 模型不设思考等级", async () => {
