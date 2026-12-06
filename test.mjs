@@ -39,6 +39,9 @@ import {
   updateLatestIndex,
   archiveWebGeminiResult,
   buildSetupAndSendRunCode,
+  buildPollAndExtractRunCode,
+  buildClickRetryButtonRunCode,
+  buildReloadAndCheckRunCode,
   isValidGeminiAppUrl,
   isGenericWebGeminiRefusal,
   sanitizeHistoryForWebGemini,
@@ -1644,5 +1647,349 @@ test("packProjectMaterials filters noise/licenses, prioritizes matched subprojec
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
     fs.rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test("buildPollAndExtractRunCode detects mid-stream error even when stop button stays visible and ignores error words inside body prose", async () => {
+  const runPollWithDom = async ({ doc, baselineCount = 0, maxWaitMs = 5000 }) => {
+    const code = buildPollAndExtractRunCode({ pageId: 241, baselineCount, maxWaitMs });
+    let tick = 0;
+    const browser = {
+      page: () => ({
+        async evaluateInPage(fn, arg) {
+          const prevDoc = globalThis.document;
+          const prevLoc = globalThis.location;
+          globalThis.document = doc;
+          globalThis.location = { href: "https://gemini.google.com/app/test-err" };
+          try {
+            return { value: fn(arg) };
+          } finally {
+            globalThis.document = prevDoc;
+            globalThis.location = prevLoc;
+          }
+        },
+        async waitForTime() {
+          tick += 1;
+          if (tick > 6) throw new Error("stop-loop");
+        }
+      })
+    };
+    const runnerFn = new Function("browser", code);
+    const packed = await runnerFn(browser);
+    return extractMarkedJsonFromRunResult({ content: [{ type: "text", text: packed }] }).parsed;
+  };
+
+  const makeMsgNode = (text) => ({
+    nodeType: 1,
+    tagName: "DIV",
+    innerText: text,
+    childNodes: [{ nodeType: 3, nodeValue: text }],
+    matches: () => false,
+    querySelector: () => null,
+    closest: () => null
+  });
+
+  // Case 1: Mid-stream "出现错误" + visible "重试" button while "停止回答" button is stuck visible
+  const partialText = "一、题库与竞赛教研层面的硬伤：sentence_quiz.js 中 B 选项占 76.1%。";
+  const msgNodeErr = makeMsgNode(partialText);
+  const retryBtn = {
+    disabled: false,
+    offsetParent: {},
+    innerText: "重试",
+    getAttribute: () => null,
+    closest: () => null
+  };
+  const modelRespErr = {
+    innerText: `${partialText}\n出现错误\n重试`,
+    querySelectorAll: (sel) => (sel === "button" ? [retryBtn] : [])
+  };
+  const stuckStopBtn = { disabled: false, offsetParent: {} };
+  const docErr = {
+    body: { innerText: `${partialText}\n出现错误\n重试` },
+    querySelector: (sel) => (sel.includes("停止") ? stuckStopBtn : null),
+    querySelectorAll: (sel) => {
+      if (sel === "model-response") return [modelRespErr];
+      if (sel === "message-content") return [msgNodeErr];
+      return [];
+    }
+  };
+  const errRes = await runPollWithDom({ doc: docErr, baselineCount: 0 });
+  assert.equal(errRes.done, false);
+  assert.equal(errRes.streamError, true);
+  assert.equal(errRes.hasRetryButton, true);
+  assert.equal(errRes.errorBanner, true);
+  assert.equal(errRes.isGenerating, true);
+  assert.equal(errRes.partialText, partialText);
+
+  // Case 2: Normal completed response discussing "出现错误" & "网络错误" inside body prose must NOT false-positive
+  const proseText = "当接口出现错误或网络错误时，客户端应提示用户请稍后重试。";
+  const msgNodeOk = makeMsgNode(proseText);
+  const redoMenuBtn = {
+    disabled: false,
+    offsetParent: {},
+    innerText: "重做",
+    getAttribute: () => null,
+    closest: () => null
+  };
+  const modelRespOk = {
+    innerText: `${proseText}\n重做\n举报法律问题`,
+    querySelectorAll: (sel) => (sel === "button" ? [redoMenuBtn] : [])
+  };
+  const docOk = {
+    body: { innerText: `${proseText}\n重做\n举报法律问题` },
+    querySelector: () => null,
+    querySelectorAll: (sel) => {
+      if (sel === "model-response") return [modelRespOk];
+      if (sel === "message-content") return [msgNodeOk];
+      return [];
+    }
+  };
+  const okRes = await runPollWithDom({ doc: docOk, baselineCount: 0 });
+  assert.equal(okRes.done, true);
+  assert.equal(okRes.text, proseText);
+
+  // Case 3: Multi-turn continuation where old turn (count === baselineCount) still had a Retry button must NOT trigger streamError
+  const oldRes = await runPollWithDom({ doc: docErr, baselineCount: 1, maxWaitMs: 0 });
+  assert.equal(oldRes.streamError, false);
+  assert.equal(oldRes.hasRetryButton, false);
+
+  // Verify helper builders produce valid JS strings referencing pageId
+  assert.match(buildClickRetryButtonRunCode(241), /browser\.page\(241\)/);
+  assert.match(buildReloadAndCheckRunCode(241), /hasRetryButton/);
+});
+
+test("executeWebGeminiDirect clicks in-page Retry once on mid-stream error and recovers when retry succeeds", async () => {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wg-retry-ok-"));
+  try {
+    let pollCalls = 0;
+    let retryClicks = 0;
+    const clientFactory = () => ({
+      async initialize() {},
+      async callTool() {},
+      async runScript(code) {
+        if (code.includes("browser.open")) {
+          return { ok: true, pageId: 241, baselineCount: 0, actualPickerLine: '当前模式为“Carbon 高”', uploadedNames: [], notes: [] };
+        }
+        if (code.includes("wantDisableSearch")) {
+          retryClicks += 1;
+          return { ok: true, clicked: true, disabledSearch: true, label: "重试", url: "https://gemini.google.com/app/retried" };
+        }
+        if (code.includes("message-content")) {
+          pollCalls += 1;
+          if (pollCalls === 1) {
+            return {
+              ok: true,
+              done: false,
+              streamError: true,
+              hasRetryButton: true,
+              errorBanner: true,
+              isGenerating: true,
+              partialLen: 660,
+              partialText: "半截正文：选项分布偏斜",
+              url: "https://gemini.google.com/app/564ea31f"
+            };
+          }
+          return {
+            ok: true,
+            done: true,
+            text: "完整缺陷报告：1. 选项洗牌；2. 移动端音频解锁；3. 错题本边界修复。",
+            url: "https://gemini.google.com/app/retried"
+          };
+        }
+        return { ok: true };
+      }
+    });
+
+    const events = [];
+    for await (const ev of executeWebGeminiDirect({
+      promptText: "看看缺陷",
+      cwd: workDir,
+      state: { role: "none", model: "carbon", thinking: "high", webSearch: true, attachProject: false, keepHistory: true },
+      bypassQueue: true,
+      clientFactory,
+      pollWindowMs: 500,
+      maxPollRounds: 10,
+      maxStreamErrorRetries: 1
+    })) {
+      events.push(ev);
+    }
+
+    assert.equal(retryClicks, 1);
+    assert.equal(pollCalls, 2);
+    const doneEv = events.find((e) => e.kind === "done");
+    assert.ok(doneEv, "should recover to done after clicking Retry");
+    assert.match(doneEv.body, /完整缺陷报告/);
+    const progressText = events.filter((e) => e.kind === "progress").map((e) => e.text).join("");
+    assert.match(progressText, /停止按钮处于假死状态/);
+    assert.match(progressText, /顺手取消联网搜索/);
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("executeWebGeminiDirect stops fast on repeated mid-stream error and preserves partialBody", async () => {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wg-retry-stop-"));
+  try {
+    let pollCalls = 0;
+    let retryClicks = 0;
+    const partial = "已写出的核心缺陷：sentence_quiz.js 的 B 选项占比高达 76.1%。";
+    const clientFactory = () => ({
+      async initialize() {},
+      async callTool() {},
+      async runScript(code) {
+        if (code.includes("browser.open")) {
+          return { ok: true, pageId: 241, baselineCount: 0, actualPickerLine: '当前模式为“Carbon 高”', uploadedNames: [], notes: [] };
+        }
+        if (code.includes("wantDisableSearch")) {
+          retryClicks += 1;
+          return { ok: true, clicked: true, disabledSearch: false };
+        }
+        if (code.includes("message-content")) {
+          pollCalls += 1;
+          return {
+            ok: true,
+            done: false,
+            streamError: true,
+            hasRetryButton: true,
+            errorBanner: true,
+            isGenerating: true,
+            partialLen: partial.length,
+            partialText: partial,
+            url: "https://gemini.google.com/app/564ea31f"
+          };
+        }
+        return { ok: true };
+      }
+    });
+
+    const events = [];
+    for await (const ev of executeWebGeminiDirect({
+      promptText: "看看缺陷",
+      cwd: workDir,
+      state: { role: "none", model: "carbon", thinking: "high", webSearch: false, attachProject: false, keepHistory: true },
+      bypassQueue: true,
+      clientFactory,
+      pollWindowMs: 500,
+      maxPollRounds: 22,
+      extraStreamingRounds: 4,
+      maxStreamErrorRetries: 1
+    })) {
+      events.push(ev);
+    }
+
+    assert.equal(retryClicks, 1);
+    assert.equal(pollCalls, 2, "must stop immediately after 1 retry instead of waiting 26 rounds");
+    const blockedEv = events.find((e) => e.kind === "blocked");
+    assert.ok(blockedEv);
+    assert.equal(blockedEv.partialBody, partial);
+    assert.match(blockedEv.reason, /已生成的部分正文/);
+    assert.match(blockedEv.reason, /76\.1%/);
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("executeWebGeminiDirect stops on stalled partial output without granting extraStreamingRounds, while allowing deep thinking at 0 chars", async () => {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wg-stall-partial-"));
+  try {
+    // 1. Stalled partial text triggers reload check and stops fast
+    let pollCalls = 0;
+    let reloadCalls = 0;
+    const runWith = async (scenario) => {
+      pollCalls = 0;
+      reloadCalls = 0;
+      const clientFactory = () => ({
+        async initialize() {},
+        async callTool() {},
+        async runScript(code) {
+          if (code.includes("browser.open")) {
+            return { ok: true, pageId: 242, baselineCount: 0, actualPickerLine: '当前模式为“Carbon 高”', uploadedNames: [], notes: [] };
+          }
+          if (code.includes("page.reload()")) {
+            reloadCalls += 1;
+            return {
+              ok: true,
+              url: "https://gemini.google.com/app/stalled",
+              hasStop: true,
+              hasRetryButton: false,
+              errorBanner: false,
+              textLen: 660,
+              partialText: "半截停滞正文"
+            };
+          }
+          if (code.includes("message-content")) {
+            pollCalls += 1;
+            if (scenario === "stalled") {
+              return { ok: true, done: false, isGenerating: true, partialLen: 660, url: "https://gemini.google.com/app/stalled" };
+            }
+            if (scenario === "thinking") {
+              if (pollCalls <= 5) {
+                return { ok: true, done: false, isGenerating: true, thinkingActive: true, partialLen: 0, url: "https://gemini.google.com/app/thinking" };
+              }
+              return { ok: true, done: true, text: "深度思考完成后的完整正文", url: "https://gemini.google.com/app/thinking" };
+            }
+            // scenario === "growing"
+            if (pollCalls <= 4) {
+              return { ok: true, done: false, isGenerating: true, partialLen: pollCalls * 300, url: "https://gemini.google.com/app/growing" };
+            }
+            return { ok: true, done: true, text: "持续增长触发加时后的完整正文", url: "https://gemini.google.com/app/growing" };
+          }
+          return { ok: true };
+        }
+      });
+      const events = [];
+      for await (const ev of executeWebGeminiDirect({
+        promptText: "审稿",
+        cwd: workDir,
+        state: { role: "none", model: "carbon", thinking: "high", webSearch: false, attachProject: false, keepHistory: true },
+        bypassQueue: true,
+        clientFactory,
+        pollWindowMs: 200,
+        maxPollRounds: scenario === "growing" ? 3 : 10,
+        extraStreamingRounds: 3,
+        maxStalledPartialRounds: 2
+      })) {
+        events.push(ev);
+      }
+      return events;
+    };
+
+    const stalledEvs = await runWith("stalled");
+    assert.equal(pollCalls, 3, "1 initial partial + 2 stalled rounds should trigger reload & stop");
+    assert.equal(reloadCalls, 1);
+    const stalledBlocked = stalledEvs.find((e) => e.kind === "blocked");
+    assert.ok(stalledBlocked);
+    assert.equal(stalledBlocked.partialBody, "半截停滞正文");
+
+    const thinkingEvs = await runWith("thinking");
+    assert.equal(reloadCalls, 0, "0-char deep thinking must never trigger stalled-partial reload");
+    assert.ok(thinkingEvs.some((e) => e.kind === "done"));
+
+    const growingEvs = await runWith("growing");
+    assert.equal(pollCalls, 5, "actively growing stream should get extraStreamingRounds past maxPollRounds=3");
+    assert.ok(growingEvs.some((e) => e.kind === "done"));
+
+    // 4. /web fetch command surfaces streamError cleanly with partialBody instead of claiming still generating
+    const store = createOutsourceStore();
+    const fetchReply = await handleWebGeminiCommand("fetch 241", "sess-fetch-err", store, () => {}, {
+      cwd: workDir,
+      fetchPageFn: async () => ({
+        ok: true,
+        done: false,
+        pageId: 241,
+        url: "https://gemini.google.com/app/564ea31f",
+        isGenerating: true,
+        streamError: true,
+        hasRetryButton: true,
+        partialLen: 660,
+        partialBody: "半截正文预览内容"
+      })
+    });
+    assert.equal(fetchReply.kind, "error");
+    assert.match(fetchReply.text, /生成中途报错中断/);
+    assert.match(fetchReply.text, /停止按钮处于假死状态/);
+    assert.match(fetchReply.text, /半截正文预览内容/);
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
   }
 });

@@ -1290,6 +1290,15 @@ export async function handleWebGeminiCommand(rawInput, sessionId, store, writeLo
         return { kind: "error", text: `补抓失败（pageId=${pageId}）：${res?.reason || "页面受阻或已关闭"}。` };
       }
       if (!res.done) {
+        if (res.streamError) {
+          const preview = res.partialBody
+            ? `\n\n#### 已生成的部分正文（供参考，未写入 \`LATEST.json\`）\n\n${res.partialBody.slice(0, 3000)}${res.partialBody.length > 3000 ? "\n\n…（已截断）" : ""}`
+            : "";
+          return {
+            kind: "error",
+            text: `⚠️ 后台标签页 \`pageId=${pageId}\` 生成中途报错中断（已输出约 ${res.partialLen || 0} 字${res.isGenerating ? "，停止按钮处于假死状态" : ""}），请在 BrowserOS neo 中点击「重试」或重新发起。${res.url ? `\n- 相关页面：${res.url}` : ""}${preview}`
+          };
+        }
         return {
           kind: "success",
           text: `⏳ 后台标签页 \`pageId=${pageId}\` 仍在思考/输出中（当前约 ${res.partialLen || 0} 字），请稍后再发 \`/web fetch ${pageId}\`。`

@@ -2034,6 +2034,8 @@ export function buildPollAndExtractRunCode({ pageId, baselineCount = 0, maxWaitM
           const stopBtn = document.querySelector('button[aria-label*="停止"], button[aria-label*="Stop"]');
           const isStopVisible = Boolean(stopBtn && stopBtn.offsetParent !== null && !stopBtn.disabled);
 
+          const modelResponses = Array.from(document.querySelectorAll("model-response"));
+          const lastModelResp = modelResponses.length > 0 ? modelResponses[modelResponses.length - 1] : null;
           const nodes = Array.from(document.querySelectorAll("message-content"));
           const lastNode = nodes.length > 0 ? nodes[nodes.length - 1] : null;
           const panel = lastNode ? (lastNode.querySelector(".markdown-main-panel") || lastNode) : null;
@@ -2122,13 +2124,55 @@ export function buildPollAndExtractRunCode({ pageId, baselineCount = 0, maxWaitM
           };
 
           const text = toCleanMarkdown(panel);
+          const hasNewTurnContainer =
+            nodes.length > baseCount ||
+            modelResponses.length > baseCount ||
+            (baseCount === 0 && (nodes.length > 0 || modelResponses.length > 0));
+          const findVisibleRetryBtn = (root) => {
+            if (!root) return null;
+            const btns = Array.from(root.querySelectorAll("button"));
+            for (let i = btns.length - 1; i >= 0; i--) {
+              const b = btns[i];
+              if (!b || b.disabled || b.offsetParent === null) continue;
+              if (b.closest("message-content")) continue;
+              const label = (b.innerText || b.getAttribute("aria-label") || "").trim();
+              if (/^(重试|Retry|Try again)$/i.test(label)) return b;
+            }
+            return null;
+          };
+          const findDetachedBannerRetryBtn = () => {
+            if (lastModelResp) return null;
+            const banners = Array.from(document.querySelectorAll(".banner-action-button"));
+            const lastBanner = banners.length > 0 ? banners[banners.length - 1] : null;
+            if (!lastBanner || lastBanner.closest("model-response")) return null;
+            return findVisibleRetryBtn(lastBanner.parentElement);
+          };
+          const hasRetryButton = Boolean(
+            hasNewTurnContainer && (findVisibleRetryBtn(lastModelResp) || findDetachedBannerRetryBtn())
+          );
+          let respChromeTail = "";
+          if (hasNewTurnContainer && lastModelResp) {
+            const fullRespText = (lastModelResp.innerText || "").trim();
+            const msgRaw = lastNode ? (lastNode.innerText || "").trim() : "";
+            if (msgRaw) {
+              const anchor = msgRaw.slice(-80);
+              const idx = fullRespText.lastIndexOf(anchor);
+              respChromeTail = idx >= 0 ? fullRespText.slice(idx + anchor.length).trim() : "";
+            } else {
+              respChromeTail = fullRespText.slice(-300);
+            }
+          }
           const hasNewResponse = nodes.length > baseCount || (baseCount === 0 && text.length > 0);
           const thinkingActive = Boolean(
             document.querySelector('[aria-label*="正在思考"], [aria-label*="Thinking"], mat-progress-bar, .thinking-indicator, mat-progress-spinner')
           );
           const tailBody = bodyText.slice(-300);
           const stuckSearching = /正在搜索网络|Searching the web/i.test(tailBody);
-          const errorBanner = /(出了点问题|Something went wrong|无法生成|请稍后重试|网络错误)/i.test(tailBody);
+          const errorRe = /(出现错误|出了点问题|Something went wrong|An error occurred|无法生成|请稍后重试|网络错误)/i;
+          const errorBanner = Boolean(
+            (respChromeTail && errorRe.test(respChromeTail)) ||
+            (text.length === 0 && errorRe.test(tailBody))
+          );
 
           return {
             blocked: false,
@@ -2137,6 +2181,7 @@ export function buildPollAndExtractRunCode({ pageId, baselineCount = 0, maxWaitM
             thinkingActive,
             stuckSearching,
             errorBanner,
+            hasRetryButton,
             responseCount: nodes.length,
             hasNewResponse,
             text
@@ -2146,13 +2191,38 @@ export function buildPollAndExtractRunCode({ pageId, baselineCount = 0, maxWaitM
       };
 
       let emptyIdleHits = 0;
+      let streamErrorHits = 0;
       while (Date.now() - startAt < ARG.maxWaitMs) {
         const st = await readState();
         if (st.blocked) {
           return pack({ ok: false, blocked: true, reason: st.reason, pageId: ARG.pageId, url: st.url || "" });
         }
         const curText = String(st.text || "").trim();
-        if (!st.isGenerating && st.hasNewResponse && curText.length > 0) {
+        const isMidStreamError = Boolean(
+          st.hasRetryButton || (st.errorBanner && (st.hasNewResponse || curText.length > 0))
+        );
+        if (isMidStreamError) {
+          streamErrorHits += 1;
+          emptyIdleHits = 0;
+          stableHits = 0;
+          if (streamErrorHits >= 2) {
+            return pack({
+              ok: true,
+              done: false,
+              streamError: true,
+              hasRetryButton: Boolean(st.hasRetryButton),
+              errorBanner: Boolean(st.errorBanner),
+              isGenerating: Boolean(st.isGenerating),
+              pageId: ARG.pageId,
+              url: st.url || "",
+              partialLen: curText.length,
+              partialText: curText
+            });
+          }
+        } else {
+          streamErrorHits = 0;
+        }
+        if (!isMidStreamError && !st.isGenerating && st.hasNewResponse && curText.length > 0) {
           emptyIdleHits = 0;
           if (curText === lastText) {
             stableHits += 1;
@@ -2169,7 +2239,7 @@ export function buildPollAndExtractRunCode({ pageId, baselineCount = 0, maxWaitM
             lastText = curText;
             stableHits = 1;
           }
-        } else if (!st.isGenerating && curText.length === 0) {
+        } else if (!isMidStreamError && !st.isGenerating && curText.length === 0) {
           lastText = "";
           stableHits = 0;
           emptyIdleHits += 1;
@@ -2185,7 +2255,7 @@ export function buildPollAndExtractRunCode({ pageId, baselineCount = 0, maxWaitM
               partialLen: 0
             });
           }
-        } else {
+        } else if (!isMidStreamError) {
           emptyIdleHits = 0;
           lastText = curText;
           stableHits = 0;
@@ -2194,21 +2264,83 @@ export function buildPollAndExtractRunCode({ pageId, baselineCount = 0, maxWaitM
       }
 
       const finalSt = await readState();
+      const finalText = String(finalSt.text || "").trim();
+      const finalMidStreamError = Boolean(
+        finalSt.hasRetryButton || (finalSt.errorBanner && (finalSt.hasNewResponse || finalText.length > 0))
+      );
       return pack({
         ok: true,
         done: false,
-        stalledEmpty: Boolean(!finalSt.isGenerating && String(finalSt.text || "").trim().length === 0 && emptyIdleHits >= 8),
+        streamError: finalMidStreamError,
+        hasRetryButton: Boolean(finalSt.hasRetryButton),
+        errorBanner: Boolean(finalSt.errorBanner),
+        stalledEmpty: Boolean(!finalMidStreamError && !finalSt.isGenerating && finalText.length === 0 && emptyIdleHits >= 8),
         stuckSearching: Boolean(finalSt.stuckSearching),
         pageId: ARG.pageId,
         url: finalSt.url || "",
         isGenerating: Boolean(finalSt.isGenerating),
         thinkingActive: Boolean(finalSt.thinkingActive),
-        partialLen: String(finalSt.text || "").length
+        partialLen: finalText.length,
+        ...(finalMidStreamError ? { partialText: finalText } : {})
       });
     })();
   };
 
   return `return (${scriptBody.toString()})(${argJson});`;
+}
+
+export function buildClickRetryButtonRunCode(pageId, { disableWebSearch = true } = {}) {
+  const disableSearchFlag = Boolean(disableWebSearch);
+  return `
+const pack = (obj) => "${RESULT_BEGIN}" + JSON.stringify(obj) + "${RESULT_END}";
+try {
+  const page = browser.page(${Number(pageId)});
+  const res = await page.evaluateInPage((wantDisableSearch) => {
+    let disabledSearch = false;
+    if (wantDisableSearch) {
+      const searchChip = document.querySelector(
+        'button[aria-label*="取消选择“在 Google 上搜索”"], button[aria-label*="取消选择\\"在 Google 上搜索\\""], button[aria-label*="Deselect"][aria-label*="Search"]'
+      );
+      if (searchChip && searchChip.offsetParent !== null && !searchChip.disabled) {
+        searchChip.click();
+        disabledSearch = true;
+      }
+    }
+    const findVisibleRetryBtn = (root) => {
+      if (!root) return null;
+      const btns = Array.from(root.querySelectorAll("button"));
+      for (let i = btns.length - 1; i >= 0; i--) {
+        const b = btns[i];
+        if (!b || b.disabled || b.offsetParent === null) continue;
+        if (b.closest("message-content")) continue;
+        const label = (b.innerText || b.getAttribute("aria-label") || "").trim();
+        if (/^(重试|Retry|Try again)$/i.test(label)) return b;
+      }
+      return null;
+    };
+    const modelResponses = Array.from(document.querySelectorAll("model-response"));
+    const lastModelResp = modelResponses.length > 0 ? modelResponses[modelResponses.length - 1] : null;
+    const banners = Array.from(document.querySelectorAll(".banner-action-button"));
+    const lastBanner = banners.length > 0 ? banners[banners.length - 1] : null;
+    const detachedBannerHost = (!lastModelResp && lastBanner && !lastBanner.closest("model-response"))
+      ? lastBanner.parentElement
+      : null;
+    const retryBtn = findVisibleRetryBtn(lastModelResp) || findVisibleRetryBtn(detachedBannerHost);
+    if (!retryBtn) {
+      return { clicked: false, disabledSearch, url: location.href || "" };
+    }
+    retryBtn.click();
+    return { clicked: true, disabledSearch, label: (retryBtn.innerText || "").trim(), url: location.href || "" };
+  }, ${disableSearchFlag});
+  const val = res?.value ?? res ?? {};
+  if (val.clicked) {
+    await page.waitForTime(2000);
+  }
+  return pack({ ok: true, ...val });
+} catch (err) {
+  return pack({ ok: false, clicked: false, error: String(err) });
+}
+`;
 }
 
 export function buildReloadAndCheckRunCode(pageId) {
@@ -2220,14 +2352,39 @@ try {
   await page.waitForTime(3500);
   const info = await page.info();
   const check = await page.evaluateInPage(() => {
+    const modelResponses = Array.from(document.querySelectorAll("model-response"));
+    const lastModelResp = modelResponses.length > 0 ? modelResponses[modelResponses.length - 1] : null;
     const nodes = Array.from(document.querySelectorAll("message-content"));
     const last = nodes[nodes.length - 1];
     const panel = last ? (last.querySelector(".markdown-main-panel") || last) : null;
     const stopBtn = document.querySelector('button[aria-label*="停止"], button[aria-label*="Stop"]');
+    const panelText = panel ? (panel.innerText || "").trim() : "";
+    let respChromeTail = "";
+    if (lastModelResp) {
+      const fullResp = (lastModelResp.innerText || "").trim();
+      const rawMsg = last ? (last.innerText || "").trim() : "";
+      if (rawMsg) {
+        const anchor = rawMsg.slice(-80);
+        const idx = fullResp.lastIndexOf(anchor);
+        respChromeTail = idx >= 0 ? fullResp.slice(idx + anchor.length).trim() : "";
+      } else {
+        respChromeTail = fullResp.slice(-300);
+      }
+    }
+    const btns = lastModelResp ? Array.from(lastModelResp.querySelectorAll("button")) : [];
+    const hasRetryButton = btns.some((b) => {
+      if (!b || b.disabled || b.offsetParent === null || b.closest("message-content")) return false;
+      return /^(重试|Retry|Try again)$/i.test((b.innerText || b.getAttribute("aria-label") || "").trim());
+    });
+    const errorRe = /(出现错误|出了点问题|Something went wrong|An error occurred|无法生成|请稍后重试|网络错误)/i;
+    const errorBanner = Boolean(respChromeTail && errorRe.test(respChromeTail));
     return {
       url: location.href || "",
       hasStop: Boolean(stopBtn && stopBtn.offsetParent !== null && !stopBtn.disabled),
-      textLen: panel ? (panel.innerText || "").trim().length : 0
+      hasRetryButton,
+      errorBanner,
+      textLen: panelText.length,
+      partialText: panelText.slice(0, 8000)
     };
   });
   return pack({ ok: true, ...(check?.value ?? {}), url: check?.value?.url || info?.url || "" });
@@ -2308,7 +2465,10 @@ export async function fetchWebGeminiPage({
       pageId: numId,
       url: pollRes?.url || "",
       isGenerating: Boolean(pollRes?.isGenerating),
-      partialLen: Number(pollRes?.partialLen || 0)
+      streamError: Boolean(pollRes?.streamError),
+      hasRetryButton: Boolean(pollRes?.hasRetryButton),
+      partialLen: Number(pollRes?.partialLen || 0),
+      ...(pollRes?.partialText ? { partialBody: cleanExtractedGeminiBody(pollRes.partialText, uploadedNames) } : {})
     };
   }
   const body = cleanExtractedGeminiBody(pollRes.text, uploadedNames);
@@ -2875,6 +3035,8 @@ export async function* executeWebGeminiDirect({
   pollWindowMs = 42_000,
   maxRefusalRetries = 1,
   refusalRetryDelayMs = 3_000,
+  maxStreamErrorRetries = 1,
+  maxStalledPartialRounds = 4,
   writeLog = () => {}
 }) {
   const roleId = normalizeWebGeminiRole(state?.role) || "none";
@@ -3222,6 +3384,23 @@ export async function* executeWebGeminiDirect({
 
       let totalRounds = maxPollRounds;
       let extendedStreaming = false;
+      let streamErrorRetries = 0;
+      const streamRetryBudget = Math.max(0, Number(maxStreamErrorRetries) || 0);
+      const stalledPartialLimit = Math.max(0, Number(maxStalledPartialRounds) || 0);
+      let lastPartialLen = 0;
+      let stalledPartialRounds = 0;
+      let lastProgressGrew = false;
+      const formatPartialNote = (rawPartial) => {
+        const cleaned = cleanExtractedGeminiBody(rawPartial || "", setupRes.uploadedNames);
+        if (!cleaned) return { partialBody: "", snippet: "" };
+        const preview = cleaned.length > 4000
+          ? `${cleaned.slice(0, 4000)}\n\n…（已截断，完整半截正文共 ${cleaned.length} 字，可在后台标签页查看）`
+          : cleaned;
+        return {
+          partialBody: cleaned,
+          snippet: `\n\n#### 已生成的部分正文（供参考，未写入 \`LATEST.json\`）\n\n${preview}`
+        };
+      };
       try {
         for (let round = 1; round <= totalRounds; round++) {
           if (signal?.aborted) {
@@ -3250,6 +3429,58 @@ export async function* executeWebGeminiDirect({
             done = true;
             break;
           }
+          if (pollRes?.streamError) {
+            const errPartialLen = Number(pollRes?.partialLen || 0);
+            if (pollRes.hasRetryButton && streamErrorRetries < streamRetryBudget) {
+              streamErrorRetries += 1;
+              yield {
+                kind: "progress",
+                text: `⚠️ 检测到网页端中途报错中断（${errPartialLen > 0 ? `已输出约 ${errPartialLen} 字` : "尚无正文"}${pollRes.isGenerating ? "，停止按钮处于假死状态" : ""}），正在自动点击页面「重试」按钮尝试挽回（第 ${streamErrorRetries}/${streamRetryBudget} 次）…\n`
+              };
+              let retryClick = null;
+              try {
+                retryClick = await client.runScript(
+                  buildClickRetryButtonRunCode(pageId, { disableWebSearch: true }),
+                  { timeout: 15_000, signal }
+                );
+              } catch {}
+              if (retryClick?.ok && retryClick.clicked) {
+                writeLog("web-gemini mid-stream error retry clicked", {
+                  pageId,
+                  attempt,
+                  retry: streamErrorRetries,
+                  errPartialLen,
+                  disabledSearch: Boolean(retryClick.disabledSearch)
+                });
+                lastPartialLen = 0;
+                stalledPartialRounds = 0;
+                lastProgressGrew = false;
+                yield {
+                  kind: "progress",
+                  text: `🔄 已触发页面「重试」${retryClick.disabledSearch ? "（并已顺手取消联网搜索）" : ""}，继续等待完整输出…\n`
+                };
+                continue;
+              }
+            }
+            const { partialBody, snippet } = formatPartialNote(pollRes.partialText);
+            writeLog("web-gemini mid-stream error stopped", {
+              pageId,
+              attempt,
+              streamErrorRetries,
+              partialLen: partialBody.length || errPartialLen,
+              isGenerating: Boolean(pollRes.isGenerating),
+              hasRetryButton: Boolean(pollRes.hasRetryButton)
+            });
+            yield {
+              kind: "blocked",
+              reason: `Google 网页端本次生成中途报错中断（${pollRes.isGenerating ? "检测到「停止回答」按钮假死滞留，但页面已弹出报错/重试提示" : "页面已弹出报错提示"}，${streamErrorRetries > 0 ? `已自动点击「重试」${streamErrorRetries} 次仍未恢复` : "已立即止损避免白等与长期占锁"}）。建议关闭「联网搜索」后重新发起，或在后台标签页手动点「重试」。${snippet}`,
+              pageId,
+              url: pollRes.url || "",
+              partialBody,
+              resultFile: packResult?.resultFile || ""
+            };
+            return;
+          }
           if (pollRes?.stalledEmpty) {
             yield {
               kind: "progress",
@@ -3259,7 +3490,7 @@ export async function* executeWebGeminiDirect({
             try {
               reloadCheck = await client.runScript(buildReloadAndCheckRunCode(pageId), { timeout: 20_000, signal });
             } catch {}
-            if (reloadCheck?.ok && (reloadCheck.textLen > 0 || reloadCheck.hasStop)) {
+            if (reloadCheck?.ok && !reloadCheck.hasRetryButton && !reloadCheck.errorBanner && (reloadCheck.textLen > 0 || reloadCheck.hasStop)) {
               yield { kind: "progress", text: `✅ 刷新后恢复检测到输出，继续抓取完整正文…\n` };
               continue;
             }
@@ -3275,13 +3506,70 @@ export async function* executeWebGeminiDirect({
             };
             return;
           }
-          if (round === totalRounds && !extendedStreaming && Number(pollRes?.partialLen || 0) > 0 && extraStreamingRounds > 0) {
+          const curPartialLen = Number(pollRes?.partialLen || 0);
+          if (curPartialLen > 0) {
+            if (curPartialLen === lastPartialLen) {
+              stalledPartialRounds += 1;
+              lastProgressGrew = false;
+            } else {
+              lastPartialLen = curPartialLen;
+              stalledPartialRounds = 0;
+              lastProgressGrew = true;
+            }
+          } else {
+            lastPartialLen = 0;
+            stalledPartialRounds = 0;
+            lastProgressGrew = false;
+          }
+          if (stalledPartialLimit > 0 && curPartialLen > 0 && stalledPartialRounds >= stalledPartialLimit) {
+            yield {
+              kind: "progress",
+              text: `🔎 检测到网页端正文连续 ${stalledPartialRounds + 1} 轮停在约 ${curPartialLen} 字不再增长，正在刷新核验是否已中断或假死…\n`
+            };
+            let reloadCheck = null;
+            try {
+              reloadCheck = await client.runScript(buildReloadAndCheckRunCode(pageId), { timeout: 20_000, signal });
+            } catch {}
+            const reloadedLen = Number(reloadCheck?.textLen || 0);
+            const reloadHasError = Boolean(reloadCheck?.hasRetryButton || reloadCheck?.errorBanner);
+            if (reloadCheck?.ok && !reloadHasError && reloadedLen > curPartialLen) {
+              lastPartialLen = reloadedLen;
+              stalledPartialRounds = 0;
+              lastProgressGrew = true;
+              yield { kind: "progress", text: `✅ 刷新后正文已推进至约 ${reloadedLen} 字，继续抓取完整正文…\n` };
+              continue;
+            }
+            if (reloadCheck?.ok && !reloadHasError && !reloadCheck.hasStop && reloadedLen > 0) {
+              stalledPartialRounds = 0;
+              yield { kind: "progress", text: `✅ 刷新后确认网页端已停止生成（约 ${reloadedLen} 字），立即提取完整正文…\n` };
+              continue;
+            }
+            const { partialBody, snippet } = formatPartialNote(reloadCheck?.partialText || pollRes?.partialText || "");
+            writeLog("web-gemini stalled partial stopped", {
+              pageId,
+              attempt,
+              curPartialLen,
+              reloadedLen,
+              reloadHasError,
+              stalledPartialRounds
+            });
+            yield {
+              kind: "blocked",
+              reason: `Google 网页端输出停滞在约 ${curPartialLen} 字长时间不再增长${reloadHasError ? "（刷新后确认页面已报错中断）" : "（刷新后仍无新输出，疑似断流或停止按钮假死）"}，已主动止损释放排队锁。${snippet}`,
+              pageId,
+              url: reloadCheck?.url || pollRes.url || "",
+              partialBody,
+              resultFile: packResult?.resultFile || ""
+            };
+            return;
+          }
+          if (round === totalRounds && !extendedStreaming && curPartialLen > 0 && lastProgressGrew && extraStreamingRounds > 0) {
             totalRounds += extraStreamingRounds;
             extendedStreaming = true;
           }
           const elapsedSec = Math.round((Date.now() - execStartedAt) / 1000);
-          const statusDetail = pollRes?.partialLen > 0
-            ? `已生成约 ${pollRes.partialLen} 字`
+          const statusDetail = curPartialLen > 0
+            ? `已生成约 ${curPartialLen} 字${stalledPartialRounds > 0 ? `（停滞 ${stalledPartialRounds} 轮）` : ""}`
             : (pollRes?.thinkingActive ? "深度思考推演中" : "正在生成中");
           yield {
             kind: "progress",
