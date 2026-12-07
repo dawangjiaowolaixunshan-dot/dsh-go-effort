@@ -3040,3 +3040,25 @@ test("createOutsourceStore 与 /web-gemini 指令：transport 透传与状态展
   assert.match(bad.text, /不支持的通道/);
   assert.match(r3.text, /\[wg:v=6;enabled=1;model=carbon;thinking=high;search=0;once=1;keep=0;proj=0;conn=1\]/);
 });
+
+test("findPopoverButton 仅在 AXPopover 子树内匹配，绝不误点侧栏含模型名的历史记录", async () => {
+  const { findPopoverButton } = await import("./gemini-desktop-driver.js");
+  const sidebarHistory = {
+    element_index: 80,
+    parent_index: 79,
+    role: "AXButton",
+    label: "助手：已切换直通 Gemini 网页免费池（4 Carbon · 思考 高）",
+    element_token: "s0:80"
+  };
+  // 未弹出 AXPopover 时必须返回 null，绝不误命中侧栏历史记录
+  assert.equal(findPopoverButton([sidebarHistory], (l) => l.includes("Carbon")), null);
+  // 弹出 AXPopover 时只命中弹出层子按钮
+  const els = [
+    sidebarHistory,
+    { element_index: 300, parent_index: 0, role: "AXPopover", label: "" },
+    { element_index: 301, parent_index: 300, role: "AXGroup", label: "" },
+    { element_index: 302, parent_index: 301, role: "AXButton", label: "代码和复杂工作、4 Carbon", element_token: "s0:302" }
+  ];
+  const hit = findPopoverButton(els, (l) => l.includes("Carbon"));
+  assert.equal(hit?.element_token, "s0:302");
+});

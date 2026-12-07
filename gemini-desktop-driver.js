@@ -128,6 +128,36 @@ export function findModelButton(els) {
   return findButton(els, (l) => /选择模型/.test(l));
 }
 
+/** 仅在已展开的 AXPopover 弹出层内查找按钮，避免误命中侧栏历史聊天记录。 */
+export function findPopoverButton(els, pred) {
+  const popPositions = [];
+  for (let i = 0; i < els.length; i++) {
+    if (els[i]?.role === "AXPopover") popPositions.push(i);
+  }
+  if (popPositions.length === 0) return null;
+  const popIds = new Set(popPositions.map((i) => els[i].element_index ?? i));
+  const hasParentInfo = els.some((e) => e && e.parent_index !== undefined && e.parent_index !== null);
+  if (hasParentInfo) {
+    const byIdx = new Map();
+    for (let i = 0; i < els.length; i++) byIdx.set(els[i].element_index ?? i, els[i]);
+    const inAnyPopover = (el) => {
+      let cur = el;
+      let guard = 0;
+      while (cur && guard++ < 40) {
+        const pid = cur.parent_index;
+        if (pid === undefined || pid === null) return false;
+        if (popIds.has(pid)) return true;
+        cur = byIdx.get(pid);
+      }
+      return false;
+    };
+    const found = els.find((e) => e.role === "AXButton" && !e.subrole && inAnyPopover(e) && pred(elLabel(e), e));
+    if (found) return found;
+  }
+  const firstPop = popPositions[0];
+  return els.slice(firstPop + 1).find((e) => e.role === "AXButton" && !e.subrole && pred(elLabel(e), e)) || null;
+}
+
 /** 对话区标题（用户提问）：输入框之后的 AXHeading。 */
 export function listChatHeadings(els) {
   const inputIdx = els.findIndex((e) => e.role === "AXTextArea" && INPUT_LABEL_RE.test(elLabel(e)));
@@ -892,7 +922,11 @@ export async function* runGeminiDesktop({
         return readState();
       };
       let ps = await openPicker();
-      const popPick = (s, pred) => s.els.find((e) => e.role === "AXButton" && pred(elLabel(e)));
+      if (!ps.els.some((e) => e.role === "AXPopover")) {
+        yield fail("模型选择菜单未弹出（Gemini.app 窗口当前可能处于隐藏或最小化状态，macOS 隐藏窗口无法渲染弹出菜单；请取消隐藏/最小化，让窗口留在后台即可）");
+        return;
+      }
+      const popPick = (s, pred) => findPopoverButton(s.els, pred);
       const keyBtn = popPick(ps, (l) => l.includes(mk.code));
       if (!keyBtn) {
         await closePopovers();
