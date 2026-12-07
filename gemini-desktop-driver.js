@@ -6,7 +6,7 @@
 //   3. keepHistory=false 时必须强校验已进入「临时对话」（输入框标题含“临时对话”）才发消息。
 //   4. 每次执行（含异常 / 取消）在 finally 中收起残留弹出层并 end_session 清理专属会话标签。
 //   5. 所有外部依赖（execCua / sleep / platform）均可注入，便于离线单测。
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -14,17 +14,23 @@ import path from "node:path";
 export const GEMINI_DESKTOP_BUNDLE_ID = "com.google.GeminiMacOS";
 export const DEFAULT_CUA_DRIVER_BIN = path.join(os.homedir(), ".local", "bin", "cua-driver");
 
+/** 单批写入输入框的安全字符上限与 UTF-8 字节上限（真机实测 28K 字符 / ~80KB 稳定秒过，80K 字符 / ~220KB 会触发单条消息挂起）。 */
+export const DESKTOP_BATCH_LIMIT_CHARS = 28_000;
+export const DESKTOP_BATCH_LIMIT_BYTES = 82_000;
 /**
- * 桌面端输入框可靠内联上限（字符数）。实测见 DESKTOP_NOTES。
+ * 桌面端单次任务总内联字符上限（同会话分批投喂）。实测见 DESKTOP_NOTES。
  * 超过则不内联，交给 auto 模式降级网页端。
  */
-export const DESKTOP_INLINE_LIMIT_CHARS = 60_000;
+export const DESKTOP_INLINE_LIMIT_CHARS = 600_000;
 
 export const DESKTOP_NOTES = [
   "联网搜索：Gemini.app 无显式联网开关，由模型按需自动联网；本通道忽略「联网搜索」开关。",
   "附件：沙盒文件选择面板无法在纯后台完成（强拉前台会抢焦点，已禁止），故不做真实上传；",
-  `纯文本/Markdown 材料在 ${DESKTOP_INLINE_LIMIT_CHARS} 字符内清晰标注后内联直贴，超限或二进制/图片/PDF/Office 返回 fallbackToWeb。`
+  `纯文本/Markdown 及可本机提取正文的 Word/Excel/PPT/文字版 PDF，单批 ${DESKTOP_BATCH_LIMIT_CHARS} 字符、总计 ${DESKTOP_INLINE_LIMIT_CHARS} 字符内在同一会话分批内联投喂；`,
+  "超限、扫描件 PDF 或二进制/图片类文件返回 fallbackToWeb。"
 ];
+
+const OFFICE_DOC_EXTS = new Set([".docx", ".doc", ".rtf", ".xlsx", ".pptx", ".pdf"]);
 
 const INLINE_TEXT_EXTS = new Set([
   ".md", ".markdown", ".txt", ".json", ".csv", ".tsv", ".log", ".yml", ".yaml", ".toml", ".ini",
@@ -192,26 +198,359 @@ export function extractLatestAssistantReply(state) {
   return cleanDesktopBody(uniq.map((p) => p.text).join("\n\n"));
 }
 
-/** 评估附件：能内联的纯文本返回 inlineBlocks，否则给出 fallbackToWeb 原因。 */
-export function planDesktopAttachments(files = [], { inlineLimit = DESKTOP_INLINE_LIMIT_CHARS, readFile = (f) => fs.readFileSync(f, "utf8") } = {}) {
+// ───────────── 零依赖办公文档 / 文字版 PDF 正文提取（全部本机系统自带命令，无第三方 npm 依赖） ─────────────
+
+function decodeXmlText(s) {
+  return String(s || "")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => {
+      try { return String.fromCodePoint(parseInt(hex, 16)); } catch { return ""; }
+    })
+    .replace(/&#([0-9]+);/g, (_, num) => {
+      try { return String.fromCodePoint(parseInt(num, 10)); } catch { return ""; }
+    })
+    .replace(/&amp;/g, "&");
+}
+
+const tidyText = (s) =>
+  String(s || "")
+    .replace(/\r\n?/g, "\n")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
+function runCmd(execFileSyncFn, cmd, args, extra = {}) {
+  const fn = execFileSyncFn || execFileSync;
+  const out = fn(cmd, args, {
+    encoding: "utf8",
+    timeout: 15_000,
+    maxBuffer: 16 * 1024 * 1024,
+    stdio: ["ignore", "pipe", "ignore"],
+    ...extra
+  });
+  return typeof out === "string" ? out : String(out ?? "");
+}
+
+function unzipList(filePath, execFileSyncFn) {
+  return runCmd(execFileSyncFn, "/usr/bin/unzip", ["-Z1", filePath])
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function unzipRead(filePath, entry, execFileSyncFn) {
+  try {
+    return runCmd(execFileSyncFn, "/usr/bin/unzip", ["-p", filePath, entry]);
+  } catch {
+    return "";
+  }
+}
+
+function attrOf(attrs, name) {
+  const m = new RegExp(`(?:^|\\s)${name}\\s*=\\s*"([^"]*)"`).exec(attrs || "") || new RegExp(`(?:^|\\s)${name}\\s*=\\s*'([^']*)'`).exec(attrs || "");
+  return m ? decodeXmlText(m[1]) : "";
+}
+
+function extractDocxLocal(filePath, execFileSyncFn) {
+  try {
+    const xml = unzipRead(filePath, "word/document.xml", execFileSyncFn);
+    if (xml && xml.includes("<w:")) {
+      const text = xml
+        .replace(/<w:tab\b[^>]*\/>/g, "\t")
+        .replace(/<w:br\b[^>]*\/>/g, "\n")
+        .replace(/<\/w:tc>/g, " | ")
+        .replace(/<\/w:tr>/g, "\n")
+        .replace(/<\/w:p>/g, "\n")
+        .replace(/<[^>]+>/g, "");
+      const cleaned = tidyText(decodeXmlText(text).replace(/[ \t]*\|[ \t]*\n/g, "\n"));
+      if (cleaned) return cleaned;
+    }
+  } catch {
+    /* 兜底 */
+  }
+  try {
+    return tidyText(runCmd(execFileSyncFn, "/usr/bin/textutil", ["-convert", "txt", "-stdout", filePath]));
+  } catch {
+    return "";
+  }
+}
+
+/** .docx 复用 docxFn（默认本模块实现）；.doc / .rtf 走 macOS 自带 textutil。失败返回空串。 */
+export function extractWordOrRtfText(filePath, { execFileSyncFn, docxFn } = {}) {
+  const ext = path.extname(String(filePath || "")).toLowerCase();
+  try {
+    if (ext === ".docx") return docxFn ? String(docxFn(filePath) || "") : extractDocxLocal(filePath, execFileSyncFn);
+    if (ext === ".doc" || ext === ".rtf") {
+      return tidyText(runCmd(execFileSyncFn, "/usr/bin/textutil", ["-convert", "txt", "-stdout", filePath]));
+    }
+  } catch {
+    /* 安全兜底 */
+  }
+  return "";
+}
+
+function colIndexOf(ref) {
+  const m = /^([A-Za-z]+)/.exec(ref || "");
+  if (!m) return -1;
+  let n = 0;
+  for (const ch of m[1].toUpperCase()) n = n * 26 + (ch.charCodeAt(0) - 64);
+  return n - 1;
+}
+
+/** .xlsx → 「### 工作表：名」+ 每行 `a | b`。跳过全空行与全空表。失败返回空串。 */
+export function extractXlsxText(filePath, { execFileSyncFn } = {}) {
+  try {
+    const entries = unzipList(filePath, execFileSyncFn);
+    const sharedXml = entries.includes("xl/sharedStrings.xml") ? unzipRead(filePath, "xl/sharedStrings.xml", execFileSyncFn) : "";
+    const shared = [];
+    for (const m of sharedXml.matchAll(/<si\b[^>]*>([\s\S]*?)<\/si>/g)) {
+      const inner = m[1].replace(/<rPh\b[\s\S]*?<\/rPh>/g, "");
+      let s = "";
+      for (const t of inner.matchAll(/<t\b[^>]*>([\s\S]*?)<\/t>/g)) s += t[1];
+      shared.push(decodeXmlText(s));
+    }
+    const sheetFiles = entries
+      .filter((e) => /^xl\/worksheets\/sheet[^/]*\.xml$/i.test(e))
+      .sort((a, b) => (parseInt(/(\d+)/.exec(a)?.[1] || "0", 10) - parseInt(/(\d+)/.exec(b)?.[1] || "0", 10)) || a.localeCompare(b));
+    // 工作表名与文件的对应：workbook.xml + rels
+    const wbXml = entries.includes("xl/workbook.xml") ? unzipRead(filePath, "xl/workbook.xml", execFileSyncFn) : "";
+    const relsXml = entries.includes("xl/_rels/workbook.xml.rels") ? unzipRead(filePath, "xl/_rels/workbook.xml.rels", execFileSyncFn) : "";
+    const relTarget = new Map();
+    for (const m of relsXml.matchAll(/<Relationship\b([^>]*?)\/?>/g)) {
+      const id = attrOf(m[1], "Id");
+      let target = attrOf(m[1], "Target");
+      if (!id || !target) continue;
+      target = target.startsWith("/") ? target.replace(/^\/+/, "") : path.posix.normalize(`xl/${target}`);
+      relTarget.set(id, target);
+    }
+    const sheets = [];
+    for (const m of wbXml.matchAll(/<sheet\b([^>]*?)\/?>/g)) {
+      const name = attrOf(m[1], "name");
+      const rid = attrOf(m[1], "r:id");
+      sheets.push({ name, file: relTarget.get(rid) || "" });
+    }
+    const ordered = [];
+    const used = new Set();
+    if (sheets.length) {
+      sheets.forEach((s, i) => {
+        const file = s.file && entries.includes(s.file) ? s.file : (!s.file ? sheetFiles[i] : "");
+        if (file && !used.has(file)) {
+          used.add(file);
+          ordered.push({ name: s.name || `Sheet${i + 1}`, file });
+        }
+      });
+    }
+    sheetFiles.forEach((f, i) => {
+      if (!used.has(f)) ordered.push({ name: `Sheet${ordered.length + 1}`, file: f });
+    });
+
+    const parts = [];
+    for (const sh of ordered) {
+      const xml = unzipRead(filePath, sh.file, execFileSyncFn);
+      const rows = [];
+      for (const rm of xml.matchAll(/<row\b[^>]*?(?:\/>|>([\s\S]*?)<\/row>)/g)) {
+        const cells = [];
+        let seq = 0;
+        for (const cm of (rm[1] || "").matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)) {
+          const attrs = cm[1];
+          const body = cm[2] || "";
+          const type = attrOf(attrs, "t");
+          let val = "";
+          if (type === "s") {
+            const v = /<v>([\s\S]*?)<\/v>/.exec(body);
+            val = v ? shared[parseInt(v[1], 10)] ?? "" : "";
+          } else if (type === "inlineStr") {
+            for (const t of body.matchAll(/<t\b[^>]*>([\s\S]*?)<\/t>/g)) val += decodeXmlText(t[1]);
+          } else {
+            const v = /<v>([\s\S]*?)<\/v>/.exec(body);
+            val = v ? decodeXmlText(v[1]) : "";
+          }
+          let idx = colIndexOf(attrOf(attrs, "r"));
+          if (idx < 0) idx = seq;
+          seq = idx + 1;
+          cells[idx] = String(val).replace(/\s*\n\s*/g, " ").trim();
+        }
+        const filled = Array.from(cells, (c) => c || "");
+        while (filled.length && !filled[filled.length - 1]) filled.pop();
+        if (filled.some((c) => c)) rows.push(filled.join(" | "));
+      }
+      if (rows.length) parts.push(`### 工作表：${sh.name}\n${rows.join("\n")}`);
+    }
+    return parts.join("\n\n").trim();
+  } catch {
+    return "";
+  }
+}
+
+/** .pptx → 「### 第 N 页」+ 段落文本（有备注附 `> 备注：`）。失败返回空串。 */
+export function extractPptxText(filePath, { execFileSyncFn } = {}) {
+  try {
+    const entries = unzipList(filePath, execFileSyncFn);
+    const numOf = (e, re) => {
+      const m = re.exec(e);
+      return m ? parseInt(m[1], 10) : -1;
+    };
+    const slides = entries
+      .map((e) => ({ e, n: numOf(e, /^ppt\/slides\/slide(\d+)\.xml$/i) }))
+      .filter((x) => x.n >= 0)
+      .sort((a, b) => a.n - b.n);
+    const notes = new Map(
+      entries
+        .map((e) => ({ e, n: numOf(e, /^ppt\/notesSlides\/notesSlide(\d+)\.xml$/i) }))
+        .filter((x) => x.n >= 0)
+        .map((x) => [x.n, x.e])
+    );
+    const paras = (xml) => {
+      const out = [];
+      const clean = String(xml || "").replace(/<a:fld\b[^>]*type="slidenum"[\s\S]*?<\/a:fld>/g, "");
+      for (const pm of clean.matchAll(/<a:p\b[^>]*>([\s\S]*?)<\/a:p>/g)) {
+        let s = "";
+        for (const tm of pm[1].matchAll(/<a:t(?:\s[^>]*)?>([\s\S]*?)<\/a:t>/g)) s += tm[1];
+        s = decodeXmlText(s).trim();
+        if (s) out.push(s);
+      }
+      return out;
+    };
+    const parts = [];
+    for (const sl of slides) {
+      const lines = paras(unzipRead(filePath, sl.e, execFileSyncFn));
+      const noteEntry = notes.get(sl.n);
+      const noteLines = noteEntry ? paras(unzipRead(filePath, noteEntry, execFileSyncFn)) : [];
+      if (!lines.length && !noteLines.length) continue;
+      let block = `### 第 ${sl.n} 页\n${lines.join("\n")}`.trimEnd();
+      if (noteLines.length) block += `\n> 备注：${noteLines.join(" ")}`;
+      parts.push(block);
+    }
+    return parts.join("\n\n").trim();
+  } catch {
+    return "";
+  }
+}
+
+const PDF_JXA_SCRIPT = [
+  'ObjC.import("Foundation");',
+  'ObjC.import("Quartz");',
+  'const p = $.NSProcessInfo.processInfo.environment.objectForKey("PDF_PATH").js;',
+  "const url = $.NSURL.fileURLWithPath(p);",
+  "const doc = $.PDFDocument.alloc.initWithURL(url);",
+  "let out;",
+  "if (!doc || doc.isLocked) { out = JSON.stringify({ ok: false, locked: Boolean(doc && doc.isLocked), pageCount: 0, pages: [] }); }",
+  "else {",
+  "  const n = Number(doc.pageCount);",
+  "  const pages = [];",
+  "  for (let i = 0; i < n; i++) {",
+  "    const pg = doc.pageAtIndex(i);",
+  '    pages.push(pg && pg.string ? String(pg.string.js || "") : "");',
+  "  }",
+  "  out = JSON.stringify({ ok: true, pageCount: n, pages });",
+  "}",
+  "out;"
+].join("\n");
+
+/** 文字版 PDF（macOS PDFKit，经 JXA；路径走环境变量，不拼进脚本）。扫描件返回 scanned:true，绝不返回空白成功。 */
+export function extractPdfText(filePath, { execFileSyncFn, platform = process.platform } = {}) {
+  if (platform !== "darwin") return { ok: false, scanned: false, reason: "当前不是 macOS，无法本机提取 PDF 正文", text: "" };
+  let parsed = null;
+  try {
+    const raw = runCmd(execFileSyncFn, "/usr/bin/osascript", ["-l", "JavaScript", "-e", PDF_JXA_SCRIPT], {
+      env: { ...process.env, PDF_PATH: String(filePath) }
+    });
+    const trimmed = String(raw || "").trim();
+    const firstLine = trimmed.split(/\r?\n/).find((l) => l.trim().startsWith("{")) || trimmed;
+    parsed = JSON.parse(firstLine);
+  } catch (err) {
+    return { ok: false, scanned: false, reason: `PDF 提取失败：${err?.message || err}`, text: "" };
+  }
+  if (!parsed) return { ok: false, scanned: false, reason: "PDF 提取无有效输出", text: "" };
+  if (parsed.locked) return { ok: false, scanned: false, reason: "PDF 已加密/锁定，无法提取正文", text: "" };
+  const pages = Array.isArray(parsed.pages) ? parsed.pages.map((p) => String(p || "")) : [];
+  const pageCount = Number(parsed.pageCount) || 0;
+  if (!parsed.ok || pageCount <= 0) return { ok: false, scanned: false, reason: "PDF 无有效页面或无法解析", text: "" };
+  const nonWsChars = pages.reduce((sum, p) => sum + p.replace(/\s+/g, "").length, 0);
+  if (nonWsChars < Math.min(40, pageCount * 15)) {
+    return { ok: false, scanned: true, pageCount, reason: "疑似纯图片扫描件 PDF（无有效文字层）", text: "" };
+  }
+  const text = pages
+    .map((p, i) => ({ p: tidyText(p), i }))
+    .filter((x) => x.p)
+    .map((x) => `--- 第 ${x.i + 1}/${pageCount} 页 ---\n${x.p}`)
+    .join("\n\n");
+  return { ok: true, scanned: false, pageCount, text };
+}
+
+const DOC_KIND_BY_EXT = { ".docx": "word", ".doc": "word", ".rtf": "word", ".xlsx": "excel", ".pptx": "ppt", ".pdf": "pdf" };
+
+/** 统一分发：成功 { ok:true, kind, text, meta }；失败 { ok:false, scanned, reason }。 */
+export function extractStructuredDocumentText(filePath, opts = {}) {
+  const ext = path.extname(String(filePath || "")).toLowerCase();
+  const kind = DOC_KIND_BY_EXT[ext];
+  if (!kind) return { ok: false, scanned: false, reason: `不支持本机提取的格式：${ext || "无扩展名"}` };
+  try {
+    if (kind === "pdf") {
+      const r = extractPdfText(filePath, opts);
+      if (r.ok && r.text) return { ok: true, kind, text: r.text, meta: { pageCount: r.pageCount } };
+      return { ok: false, scanned: Boolean(r.scanned), reason: r.reason || "PDF 提取失败" };
+    }
+    const text =
+      kind === "word" ? extractWordOrRtfText(filePath, opts)
+      : kind === "excel" ? extractXlsxText(filePath, opts)
+      : extractPptxText(filePath, opts);
+    if (String(text || "").trim()) return { ok: true, kind, text: String(text).trim(), meta: { ext } };
+    return { ok: false, scanned: false, reason: "正文为空或无法提取" };
+  } catch (err) {
+    return { ok: false, scanned: false, reason: `提取失败：${err?.message || err}` };
+  }
+}
+
+/** 评估附件：能内联的纯文本/可提取正文的文档返回 blocks，否则给出 fallbackToWeb 原因。 */
+export function planDesktopAttachments(
+  files = [],
+  {
+    inlineLimit = DESKTOP_INLINE_LIMIT_CHARS,
+    readFile = (f) => fs.readFileSync(f, "utf8"),
+    extractDoc = (f) => extractStructuredDocumentText(f),
+    redactText
+  } = {}
+) {
   const list = (Array.isArray(files) ? files : []).filter(Boolean);
   if (list.length === 0) return { ok: true, blocks: [], totalChars: 0 };
   const blocks = [];
   let total = 0;
   for (const f of list) {
     const ext = path.extname(f).toLowerCase();
-    if (!INLINE_TEXT_EXTS.has(ext)) {
+    let text;
+    let blockName = path.basename(f);
+    if (INLINE_TEXT_EXTS.has(ext)) {
+      try {
+        text = readFile(f);
+      } catch (err) {
+        return { ok: false, fallbackToWeb: true, reason: `读取附件「${path.basename(f)}」失败：${err?.message || err}` };
+      }
+    } else if (OFFICE_DOC_EXTS.has(ext)) {
+      let r = null;
+      try {
+        r = extractDoc(f);
+      } catch {
+        r = null;
+      }
+      if (!r?.ok || !String(r.text || "").trim()) {
+        return {
+          ok: false,
+          fallbackToWeb: true,
+          reason: `附件「${path.basename(f)}」是${r?.scanned ? "扫描件/无文字层 PDF" : "二进制/图片/PDF/Office 文件且无法提取正文"}，桌面端无法在纯后台安全上传（不会强拉前台），需走网页版上传`
+        };
+      }
+      text = typeof redactText === "function" ? String(redactText(String(r.text)) ?? r.text) : String(r.text);
+      blockName = `${path.basename(f)}（提取正文）`;
+    } else {
       return {
         ok: false,
         fallbackToWeb: true,
         reason: `附件「${path.basename(f)}」是二进制/图片/PDF/Office 类文件，桌面端无法在纯后台安全上传（不会强拉前台），需走网页版上传`
       };
-    }
-    let text;
-    try {
-      text = readFile(f);
-    } catch (err) {
-      return { ok: false, fallbackToWeb: true, reason: `读取附件「${path.basename(f)}」失败：${err?.message || err}` };
     }
     total += text.length;
     if (total > inlineLimit) {
@@ -221,9 +560,82 @@ export function planDesktopAttachments(files = [], { inlineLimit = DESKTOP_INLIN
         reason: `随附材料约 ${Math.round(total / 1000)}K 字符，超过桌面端输入框可靠内联上限（${Math.round(inlineLimit / 1000)}K 字符），需走网页版上传`
       };
     }
-    blocks.push({ name: path.basename(f), text });
+    blocks.push({ name: blockName, text });
   }
   return { ok: true, blocks, totalChars: total };
+}
+
+function splitLongText(text, size, maxBytes = Infinity) {
+  const out = [];
+  let cur = "";
+  let curBytes = 0;
+  const push = () => {
+    if (cur) out.push(cur);
+    cur = "";
+    curBytes = 0;
+  };
+  for (const line of String(text ?? "").split("\n")) {
+    const lineBytes = Buffer.byteLength(line, "utf8");
+    if (line.length > size || lineBytes > maxBytes) {
+      push();
+      let chunk = "";
+      let chunkBytes = 0;
+      for (const ch of line) {
+        const b = Buffer.byteLength(ch, "utf8");
+        if (chunk && (chunk.length + ch.length > size || chunkBytes + b > maxBytes)) {
+          out.push(chunk);
+          chunk = "";
+          chunkBytes = 0;
+        }
+        chunk += ch;
+        chunkBytes += b;
+      }
+      if (chunk) out.push(chunk);
+      continue;
+    }
+    if (cur && (cur.length + 1 + line.length > size || curBytes + 1 + lineBytes > maxBytes)) push();
+    cur = cur ? `${cur}\n${line}` : line;
+    curBytes = cur === line ? lineBytes : curBytes + 1 + lineBytes;
+  }
+  push();
+  return out;
+}
+
+/** 按单批上限切分提示词与材料；无需切分时返回与旧版完全相同的单元素数组。 */
+export function buildDesktopPromptBatches(
+  promptText,
+  blocks = [],
+  { batchLimit = DESKTOP_BATCH_LIMIT_CHARS, batchByteLimit = DESKTOP_BATCH_LIMIT_BYTES } = {}
+) {
+  const full = buildInlinePrompt(promptText, blocks);
+  const effBytes = batchLimit < DESKTOP_BATCH_LIMIT_CHARS ? batchLimit * 4 : batchByteLimit;
+  if (!blocks.length || (full.length <= batchLimit && Buffer.byteLength(full, "utf8") <= effBytes)) return [full];
+  const maxChunk = Math.max(200, batchLimit - 300);
+  const maxChunkBytes = Math.max(600, effBytes - 900);
+  const material = blocks
+    .map((b) => `=== 随附材料：${b.name} ===\n${b.text}\n=== 材料结束：${b.name} ===`)
+    .join("\n\n");
+  const chunks = splitLongText(material, maxChunk, maxChunkBytes);
+  let question = String(promptText ?? "").trim();
+  const qMax = Math.max(200, batchLimit - 600);
+  const qMaxBytes = Math.max(600, effBytes - 1800);
+  if (question.length > qMax || Buffer.byteLength(question, "utf8") > qMaxBytes) {
+    const pieces = splitLongText(question, qMax, qMaxBytes);
+    question = pieces.pop();
+    pieces.forEach((p, k) => chunks.push(`【正式问题前段 ${k + 1}/${pieces.length + 1}】\n${p}`));
+  }
+  const lastBatch = (n, lastChunk) =>
+    `【随附材料分批投喂完毕（第 ${n}/${n} 批），请结合前序批次收到的全部材料${lastChunk ? "与下方最后一批材料" : ""}，正式完整回答最后的问题】\n\n${lastChunk ? lastChunk + "\n\n---\n" : ""}【正式问题】\n${question}`;
+  const candidateLast = lastBatch(chunks.length, chunks[chunks.length - 1]);
+  const fits = candidateLast.length <= batchLimit && Buffer.byteLength(candidateLast, "utf8") <= effBytes;
+  const n = fits ? chunks.length : chunks.length + 1;
+  const feed = fits ? chunks.slice(0, -1) : chunks;
+  const lastChunk = fits ? chunks[chunks.length - 1] : "";
+  const batches = feed.map(
+    (c, k) => `【随附材料分批投喂（第 ${k + 1}/${n} 批）——请仅简短回复“已收妥 ${k + 1}/${n}”，暂勿展开分析，待收到第 ${n}/${n} 批最终问题后再完整作答】\n\n${c}`
+  );
+  batches.push(lastBatch(n, lastChunk));
+  return batches;
 }
 
 export function buildInlinePrompt(promptText, blocks = []) {
@@ -306,7 +718,10 @@ export async function* runGeminiDesktop({
   sleep = defaultSleep,
   platform = process.platform,
   inlineLimit = DESKTOP_INLINE_LIMIT_CHARS,
+  batchLimit = DESKTOP_BATCH_LIMIT_CHARS,
   readFile,
+  extractDoc,
+  redactText,
   pollIntervalMs = 2_500,
   maxWaitMs = 15 * 60_000,
   progressEveryMs = 30_000,
@@ -391,15 +806,25 @@ export async function* runGeminiDesktop({
     }
 
     // 0. 附件评估（先于任何界面操作，失败直接建议降级）
-    const plan = planDesktopAttachments(uploadFiles, { inlineLimit, ...(readFile ? { readFile } : {}) });
+    const plan = planDesktopAttachments(uploadFiles, {
+      inlineLimit,
+      ...(readFile ? { readFile } : {}),
+      ...(extractDoc ? { extractDoc } : {}),
+      ...(redactText ? { redactText } : {})
+    });
     if (!plan.ok) {
       yield fail(plan.reason);
       return;
     }
-    const finalText = buildInlinePrompt(promptText, plan.blocks);
+    const batches = buildDesktopPromptBatches(promptText, plan.blocks, { batchLimit });
     if (plan.blocks.length) {
       const sizeText = plan.totalChars >= 1000 ? `约 ${(plan.totalChars / 1000).toFixed(1).replace(/\.0$/, "")}K 字符` : `${plan.totalChars} 字符`;
-      yield { kind: "progress", text: `📎 桌面端无法纯后台上传文件，已将 ${plan.blocks.length} 份纯文本材料（${sizeText}）清晰标注后内联到消息中。\n` };
+      yield {
+        kind: "progress",
+        text: batches.length > 1
+          ? `📎 桌面端无法纯后台上传文件，已将 ${plan.blocks.length} 份材料（共 ${sizeText}）切分为 ${batches.length} 批在同会话内联分批投喂。\n`
+          : `📎 桌面端无法纯后台上传文件，已将 ${plan.blocks.length} 份纯文本材料（${sizeText}）清晰标注后内联到消息中。\n`
+      };
     }
 
     // 1. 定位主窗口
@@ -515,86 +940,121 @@ export async function* runGeminiDesktop({
     const actualLabel = cur ? `${cur.code.startsWith("4") ? cur.code : "4 " + cur.code}${shownThinking ? " " + shownThinking : ""}` : mk.name;
     yield { kind: "progress", text: `🎛️ 桌面端模型已实测切换：${actualLabel}。\n` };
 
-    // 5. 写入输入框并回读校验
-    const baselineHeadings = listChatHeadings(st.els).length;
-    input = findInputArea(st.els);
-    const setRes = await cua("set_value", { element_token: input.element_token, value: finalText }, { timeoutMs: 60_000 });
-    if (setRes?.status === "refused" || setRes?.refusal) {
-      yield fail(`写入输入框被拒：${setRes?.refusal?.message || "未知原因"}`);
-      return;
-    }
-    await settle(900);
-    st = await readState();
-    input = findInputArea(st.els);
-    const written = norm(input?.value ?? "").replace(/\r\n/g, "\n");
-    const expectNorm = norm(finalText).replace(/\r\n/g, "\n");
-    if (!written || written.length < expectNorm.length * 0.98 || written.slice(0, 200) !== expectNorm.slice(0, 200)) {
-      yield fail(`输入框回读与写入内容不一致（写入 ${expectNorm.length} 字，回读 ${written.length} 字），已放弃发送`);
-      return;
-    }
-    const sendBtn = findButton(st.els, (l) => l === "提交");
-    if (!sendBtn) {
-      yield fail("输入后找不到「提交」按钮（可能输入未生效）");
-      return;
-    }
-    await press(st, sendBtn);
-    generationStarted = true;
-    yield { kind: "progress", text: "🚀 已在桌面端 Gemini.app 后台提交，等待回答…\n" };
-
-    // 6. 轮询
     const deadline = startedAt + maxWaitMs;
-    let lastProgressAt = now();
-    let stableBody = "";
-    let stableRounds = 0;
-    let sawStop = false;
-    for (;;) {
-      await sleep(pollIntervalMs, signal);
+    // 前序批次已提交后不得再回退网页版（会重复提问）
+    const failAt = (reason) =>
+      generationStarted
+        ? { kind: "result", ok: false, fallbackToWeb: false, reason: `${reason}（前序批次已提交，未自动回退以免重复提问）` }
+        : fail(reason);
+
+    for (let bIdx = 0; bIdx < batches.length; bIdx++) {
+      const isLastBatch = bIdx === batches.length - 1;
+      const batchText = batches[bIdx];
+      const batchMarker = batches.length > 1 ? `（第 ${bIdx + 1}/${batches.length} 批）` : "";
+
+      // 5. 写入输入框并回读校验（每批发送前重读最新界面）
       st = await readState();
-      const gen = isGenerating(st.els);
-      if (gen) sawStop = true;
-      const heads = listChatHeadings(st.els);
-      if (!gen && heads.length > baselineHeadings) {
-        const body = extractLatestAssistantReply(st);
-        if (body) {
-          if (body === stableBody) stableRounds += 1;
-          else {
-            stableBody = body;
-            stableRounds = 1;
-          }
-          if (stableRounds >= 2 || (sawStop && stableRounds >= 1)) {
-            finished = true;
-            yield {
-              kind: "result",
-              ok: true,
-              body,
-              actualLabel,
-              thinkingLabel: wantThinking ? tk.label : "",
-              tempVerified: !keepHistory,
-              inlineAttachments: plan.blocks.length,
-              elapsedSec: Math.max(1, Math.round((now() - startedAt) / 1000))
-            };
-            return;
-          }
-        }
-      } else {
-        stableBody = "";
-        stableRounds = 0;
-      }
-      const t = now();
-      if (t >= deadline) {
-        const partial = heads.length > baselineHeadings ? extractLatestAssistantReply(st) : "";
-        yield {
-          kind: "result",
-          ok: false,
-          fallbackToWeb: false,
-          reason: `桌面端 Gemini.app 回答超过 ${Math.round(maxWaitMs / 60000)} 分钟仍未结束，已停止等待（本轮已提交，未自动回退以免重复提问）`,
-          partialBody: partial
-        };
+      const baselineHeadings = listChatHeadings(st.els).length;
+      input = findInputArea(st.els);
+      if (!input) {
+        yield failAt("发送前找不到输入框");
         return;
       }
-      if (t - lastProgressAt >= progressEveryMs) {
-        lastProgressAt = t;
-        yield { kind: "progress", text: `⏳ 桌面端 ${actualLabel} 仍在${gen ? "生成" : "等待"}中（已用时 ${Math.round((t - startedAt) / 1000)} 秒）…\n` };
+      const setRes = await cua("set_value", { element_token: input.element_token, value: batchText }, { timeoutMs: 60_000 });
+      if (setRes?.status === "refused" || setRes?.refusal) {
+        yield failAt(`写入输入框被拒：${setRes?.refusal?.message || "未知原因"}`);
+        return;
+      }
+      await settle(900);
+      st = await readState();
+      input = findInputArea(st.els);
+      const normCmp = (s) => norm(s).replace(/[\ufe0e\ufe0f]/g, "").replace(/\r\n/g, "\n").trim();
+      const written = normCmp(input?.value ?? "");
+      const expectNorm = normCmp(batchText);
+      if (
+        !written ||
+        written.length < expectNorm.length * 0.98 ||
+        written.slice(0, 200) !== expectNorm.slice(0, 200) ||
+        written.slice(-80) !== expectNorm.slice(-80)
+      ) {
+        yield failAt(`输入框回读与写入内容不一致（第 ${bIdx + 1}/${batches.length} 批，写入 ${expectNorm.length} 字，回读 ${written.length} 字），已放弃发送`);
+        return;
+      }
+      const sendBtn = findButton(st.els, (l) => l === "提交");
+      if (!sendBtn) {
+        yield failAt("输入后找不到「提交」按钮（可能输入未生效）");
+        return;
+      }
+      await press(st, sendBtn);
+      generationStarted = true;
+      yield {
+        kind: "progress",
+        text: batches.length > 1
+          ? `🚀 已后台提交第 ${bIdx + 1}/${batches.length} 批，${isLastBatch ? "等待正式回答" : "等待确认收妥"}…\n`
+          : "🚀 已在桌面端 Gemini.app 后台提交，等待回答…\n"
+      };
+
+      // 6. 轮询
+      let lastProgressAt = now();
+      let stableBody = "";
+      let stableRounds = 0;
+      let sawStop = false;
+      for (;;) {
+        await sleep(pollIntervalMs, signal);
+        st = await readState();
+        const gen = isGenerating(st.els);
+        if (gen) sawStop = true;
+        const heads = listChatHeadings(st.els);
+        const turnMounted = heads.length > baselineHeadings || Boolean(batchMarker && heads.some((h) => elLabel(h).includes(batchMarker)));
+        if (!gen && turnMounted) {
+          const body = extractLatestAssistantReply(st);
+          if (body) {
+            if (!isLastBatch) {
+              // 中间批只需确认模型已收妥（稳定 1 轮即可）
+              await settle(800);
+              break;
+            }
+            if (body === stableBody) stableRounds += 1;
+            else {
+              stableBody = body;
+              stableRounds = 1;
+            }
+            if (stableRounds >= 2 || (sawStop && stableRounds >= 1)) {
+              finished = true;
+              yield {
+                kind: "result",
+                ok: true,
+                body,
+                actualLabel,
+                thinkingLabel: wantThinking ? tk.label : "",
+                tempVerified: !keepHistory,
+                inlineAttachments: plan.blocks.length,
+                batchCount: batches.length,
+                elapsedSec: Math.max(1, Math.round((now() - startedAt) / 1000))
+              };
+              return;
+            }
+          }
+        } else {
+          stableBody = "";
+          stableRounds = 0;
+        }
+        const t = now();
+        if (t >= deadline) {
+          const partial = isLastBatch && heads.length > baselineHeadings ? extractLatestAssistantReply(st) : "";
+          yield {
+            kind: "result",
+            ok: false,
+            fallbackToWeb: false,
+            reason: `桌面端 Gemini.app 回答超过 ${Math.round(maxWaitMs / 60000)} 分钟仍未结束，已停止等待（本轮已提交，未自动回退以免重复提问）`,
+            partialBody: partial
+          };
+          return;
+        }
+        if (t - lastProgressAt >= progressEveryMs) {
+          lastProgressAt = t;
+          yield { kind: "progress", text: `⏳ 桌面端 ${actualLabel} 仍在${gen ? "生成" : "等待"}中（已用时 ${Math.round((t - startedAt) / 1000)} 秒）…\n` };
+        }
       }
     }
   } catch (err) {

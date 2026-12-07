@@ -3,7 +3,17 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { runGeminiDesktop, checkGeminiDesktopAvailable } from "./gemini-desktop-driver.js";
+import {
+  runGeminiDesktop,
+  checkGeminiDesktopAvailable,
+  extractWordOrRtfText as driverExtractWordOrRtfText,
+  extractXlsxText,
+  extractPptxText,
+  extractPdfText,
+  extractStructuredDocumentText as driverExtractStructuredDocumentText
+} from "./gemini-desktop-driver.js";
+
+export { extractXlsxText, extractPptxText, extractPdfText };
 
 export const DEFAULT_MCP_URL = "http://127.0.0.1:9010/mcp";
 export const DEFAULT_WEB_GEMINI_COOLDOWN_MS = 10_000;
@@ -532,6 +542,19 @@ export function extractDocxText(filePath) {
   }
 }
 
+/** .docx 复用 extractDocxText；.doc/.rtf 走 macOS textutil。 */
+export function extractWordOrRtfText(filePath, opts = {}) {
+  return driverExtractWordOrRtfText(filePath, { docxFn: extractDocxText, ...opts });
+}
+
+/** 统一分发 .docx/.doc/.rtf/.xlsx/.pptx/.pdf 的零依赖正文提取。 */
+export function extractStructuredDocumentText(filePath, opts = {}) {
+  return driverExtractStructuredDocumentText(filePath, { docxFn: extractDocxText, ...opts });
+}
+
+const OFFICE_EXTRACT_EXTS = new Set([".doc", ".rtf", ".xlsx", ".pptx", ".pdf"]);
+const OFFICE_KIND_LABEL = { word: "Word 正文提取", excel: "Excel 表格提取", ppt: "PPT 讲稿提取", pdf: "PDF 正文提取" };
+
 export function stripHtmlToCleanText(html, maxChars = 6000) {
   const noCode = String(html || "")
     .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
@@ -633,12 +656,25 @@ export function packProjectMaterials({
       }
       return;
     }
+    let officeFailReason = "";
+    if (OFFICE_EXTRACT_EXTS.has(ext) && st.size <= 20 * 1024 * 1024) {
+      const ex = extractStructuredDocumentText(real);
+      if (ex?.ok && String(ex.text || "").trim()) {
+        candidates.push({ path: real, size: st.size, kind: "office", text: ex.text, docKind: ex.kind });
+        return;
+      }
+      officeFailReason = ex?.scanned ? "疑似扫描件 PDF（无文字层）" : (ex?.reason || "无法提取正文");
+    }
     if (isExplicitSingleFile && DIRECT_FILE_EXTS.has(ext)) {
       if (directFiles.length < 20) {
         directFiles.push(real);
       } else {
         skipped.push({ path: real, reason: "直传附件超过 20 个上限" });
       }
+      return;
+    }
+    if (officeFailReason) {
+      skipped.push({ path: real, reason: `办公文档/PDF 未能提取正文：${officeFailReason}` });
       return;
     }
     if (looksLikeTextFile(real)) {
@@ -851,6 +887,9 @@ export function packProjectMaterials({
             skipped.push({ path: f.path, reason: "Word 正文为空或无法提取" });
             continue;
           }
+        } else if (f.kind === "office") {
+          rawText = String(f.text || "");
+          if (!rawText.trim()) continue;
         } else if (f.kind === "html-snapshot") {
           const rawHtml = fs.readFileSync(f.path, "utf8");
           rawText = stripHtmlToCleanText(rawHtml, 4000);
@@ -863,11 +902,11 @@ export function packProjectMaterials({
         continue;
       }
       const { text: cleanText, count } = redactSecrets(rawText);
-      const ext = f.kind === "docx" || f.kind === "html-snapshot"
+      const ext = f.kind === "docx" || f.kind === "html-snapshot" || f.kind === "office"
         ? "text"
         : (path.extname(f.path).replace(/^\./, "") || "text");
       const seqNum = includedEntries.length + 1;
-      const indexLine = `${seqNum}. \`${rel}\`${f.kind === "docx" ? "（Word 正文提取）" : f.kind === "html-snapshot" ? "（网页正文精简）" : ""}`;
+      const indexLine = `${seqNum}. \`${rel}\`${f.kind === "docx" ? "（Word 正文提取）" : f.kind === "office" ? `（${OFFICE_KIND_LABEL[f.docKind] || "正文提取"}）` : f.kind === "html-snapshot" ? "（网页正文精简）" : ""}`;
       const block = `\n---\n## 文件 ${seqNum}：\`${rel}\`\n\n${formatMarkdownCodeFence(cleanText, ext)}\n`;
       const deltaBytes = Buffer.byteLength(`${indexLine}\n`, "utf8") + Buffer.byteLength(`${block}\n`, "utf8");
       if (usedBytes + deltaBytes > maxBytes) {
@@ -3072,6 +3111,7 @@ export async function* executeWebGeminiDirect({
   maxStreamErrorRetries = 1,
   maxStalledPartialRounds = 4,
   transport = "",
+  allowWebHydrogenFallback = true,
   desktopRunner = runGeminiDesktop,
   desktopChecker = checkGeminiDesktopAvailable,
   execCua,
@@ -3310,6 +3350,7 @@ export async function* executeWebGeminiDirect({
     let actualLabel = parseActualModelLabel("", modelName, thinkingLabel);
     let finalBody = "";
     let finalUrl = "";
+    let finalThinkingLabel = thinkingLabel;
     let done = false;
     let finalWebSearch = effectiveWebSearch;
     let finalKeepHistory = effectiveKeepHistory;
@@ -3344,6 +3385,7 @@ export async function* executeWebGeminiDirect({
             thinking: state?.thinking || "medium",
             keepHistory: effectiveKeepHistory,
             uploadFiles,
+            redactText: (t) => redactSecrets(t).text,
             signal,
             ...(execCua ? { execCua } : {})
           })) {
@@ -3424,8 +3466,16 @@ export async function* executeWebGeminiDirect({
 
     // Step 3 & Step 4: Submit & poll (with bounded silent retry on fast boilerplate refusal inside same queue slot)
     const retryBudget = Math.max(0, Number(maxRefusalRetries) || 0);
+    const requestedModel = String(state?.model || "neon").toLowerCase();
+    const hydrogenFallbackEligible =
+      allowWebHydrogenFallback &&
+      transportMode === "auto" &&
+      Boolean(fallbackReason) &&
+      (requestedModel === "carbon" || requestedModel === "neon");
+    let hydrogenActive = false;
+    let loopMax = retryBudget;
 
-    for (let attempt = 0; attempt <= retryBudget; attempt++) {
+    for (let attempt = 0; attempt <= loopMax; attempt++) {
       const isRetry = attempt > 0;
       const attemptStartedAt = Date.now();
       const attemptContinueUrl = isRetry ? "" : resolvedContinueUrl;
@@ -3451,8 +3501,8 @@ export async function* executeWebGeminiDirect({
       try {
         setupRes = await client.runScript(
           buildSetupAndSendRunCode({
-            model: state?.model || "neon",
-            thinking: state?.thinking || "medium",
+            model: hydrogenActive ? "hydrogen" : (state?.model || "neon"),
+            thinking: hydrogenActive ? "high" : (state?.thinking || "medium"),
             webSearch: attemptWebSearch,
             keepHistory: attemptKeepHistory,
             continueUrl: attemptContinueUrl,
@@ -3486,7 +3536,10 @@ export async function* executeWebGeminiDirect({
       }
 
       pageId = setupRes.pageId;
-      actualLabel = parseActualModelLabel(setupRes.actualPickerLine, modelName, thinkingLabel);
+      actualLabel = hydrogenActive
+        ? parseActualModelLabel(setupRes.actualPickerLine, "4 Hydrogen", "高")
+        : parseActualModelLabel(setupRes.actualPickerLine, modelName, thinkingLabel);
+      if (hydrogenActive) finalThinkingLabel = "高";
       writeLog("web-gemini submitted", {
         pageId,
         attempt,
@@ -3752,6 +3805,33 @@ export async function* executeWebGeminiDirect({
         continue;
       }
 
+      if (
+        hydrogenFallbackEligible &&
+        !hydrogenActive &&
+        attempt === retryBudget &&
+        attemptElapsedSec <= 60 &&
+        isGenericWebGeminiRefusal(finalBody)
+      ) {
+        if (!attemptContinueUrl && !attemptKeepHistory && pageId != null) {
+          try {
+            await client.runScript(buildClosePageRunCode(pageId), { timeout: 10_000, signal });
+          } catch {}
+        }
+        writeLog("web-gemini soft refusal on high-tier model, falling back to Hydrogen", {
+          attempt,
+          requestedModel,
+          bodyPreview: finalBody.slice(0, 80)
+        });
+        yield {
+          kind: "progress",
+          text: "🛟 网页版高阶模型触发软拒答，正在自动降级为网页端可用档位「4 Hydrogen · 思考 高」做兜底执行…\n"
+        };
+        hydrogenActive = true;
+        loopMax = retryBudget + 1;
+        await sleepWithAbort(refusalRetryDelayMs, signal);
+        continue;
+      }
+
       break;
     }
     }
@@ -3783,7 +3863,7 @@ export async function* executeWebGeminiDirect({
       verdict,
       sessionId,
       actualModel: actualLabel,
-      actualThinking: thinkingLabel,
+      actualThinking: finalThinkingLabel,
       webSearch: finalWebSearch,
       keepHistory: finalKeepHistory,
       url: savedUrl,

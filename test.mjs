@@ -2663,6 +2663,358 @@ test("web-gemini-cli.mjs --transport：合法值解析进 dry-run 链路，非�
   }
 });
 
+// ───────────────────── 桌面端分批投喂 / 零依赖文档提取 / 网页端 Hydrogen 兜底 ─────────────────────
+import {
+  buildDesktopPromptBatches,
+  extractPdfText as driverExtractPdfText,
+  extractStructuredDocumentText as driverExtractStructured,
+  DESKTOP_BATCH_LIMIT_CHARS
+} from "./gemini-desktop-driver.js";
+import { extractXlsxText, extractPptxText, extractPdfText, extractStructuredDocumentText } from "./web-gemini-runner.js";
+
+function makeZipFile(entries, outPath) {
+  const stage = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-zip-stage-"));
+  try {
+    for (const [rel, content] of Object.entries(entries)) {
+      const p = path.join(stage, rel);
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      fs.writeFileSync(p, content, "utf8");
+    }
+    execFileSync("zip", ["-q", "-r", "-X", outPath, "."], { cwd: stage });
+  } finally {
+    fs.rmSync(stage, { recursive: true, force: true });
+  }
+}
+
+function makeXlsx(outPath) {
+  makeZipFile(
+    {
+      "xl/workbook.xml": '<?xml version="1.0"?><workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="销售表" sheetId="1" r:id="rId1"/><sheet name="空表" sheetId="2" r:id="rId2"/></sheets></workbook>',
+      "xl/_rels/workbook.xml.rels": '<?xml version="1.0"?><Relationships><Relationship Id="rId1" Type="x" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="x" Target="worksheets/sheet2.xml"/></Relationships>',
+      "xl/sharedStrings.xml": "<sst><si><t>产品</t></si><si><t>数量 &amp; 单价</t></si><si><r><t>苹</t></r><r><t>果</t></r></si></sst>",
+      "xl/worksheets/sheet1.xml": '<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row><row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2"><v>42</v></c><c r="C2" t="inlineStr"><is><t>备注X</t></is></c></row><row r="3"/></sheetData></worksheet>',
+      "xl/worksheets/sheet2.xml": "<worksheet><sheetData/></worksheet>"
+    },
+    outPath
+  );
+}
+
+function makePptx(outPath) {
+  const slide = (t) => `<p:sld><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>${t}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>`;
+  makeZipFile(
+    {
+      "ppt/slides/slide1.xml": slide("第一页标题 &amp; 要点"),
+      "ppt/slides/slide2.xml": slide("第二页内容"),
+      "ppt/slides/slide10.xml": slide("第十页收尾"),
+      "ppt/notesSlides/notesSlide1.xml": '<p:notes><a:p><a:r><a:t>讲稿备注</a:t></a:r></a:p><a:p><a:fld type="slidenum"><a:t>1</a:t></a:fld></a:p></p:notes>'
+    },
+    outPath
+  );
+}
+
+function makeMiniPdf(text) {
+  const content = text ? `BT /F1 18 Tf 50 700 Td (${text}) Tj ET` : "";
+  const objs = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+    `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+  ];
+  let out = "%PDF-1.4\n";
+  const offs = [];
+  objs.forEach((o, i) => {
+    offs.push(out.length);
+    out += `${i + 1} 0 obj\n${o}\nendobj\n`;
+  });
+  const xref = out.length;
+  out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n${offs.map((o) => `${String(o).padStart(10, "0")} 00000 n \n`).join("")}`;
+  out += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return Buffer.from(out, "latin1");
+}
+
+const PDF_TEXT = "The quick brown fox jumps over the lazy dog while writing a real text layer for extraction";
+
+test("buildDesktopPromptBatches：小材料单轮直发与旧版一致；大材料切成多批且每批不超限、最后一批带正式问题", () => {
+  assert.equal(DESKTOP_BATCH_LIMIT_CHARS, 28_000);
+  assert.equal(buildDesktopPromptBatches("问题", []).length, 1);
+  assert.equal(buildDesktopPromptBatches("问题", [])[0], "问题");
+  const small = [{ name: "a.md", text: "短" }];
+  assert.deepEqual(buildDesktopPromptBatches("问题", small), [buildInlinePrompt("问题", small)]);
+
+  const text = Array.from({ length: 100 }, (_, i) => `行${String(i).padStart(3, "0")}：${"材".repeat(16)}`).join("\n");
+  const blocks = [{ name: "大.md", text }];
+  const batches = buildDesktopPromptBatches("请总结", blocks, { batchLimit: 800 });
+  assert.ok(batches.length >= 3, `应分 ≥3 批，实际 ${batches.length}`);
+  const n = batches.length;
+  batches.forEach((b) => assert.ok(b.length <= 800, `单批超限：${b.length}`));
+  assert.match(batches[0], new RegExp(`第 1/${n} 批.*已收妥 1/${n}`));
+  assert.match(batches[n - 1], new RegExp(`第 ${n}/${n} 批`));
+  assert.match(batches[n - 1], /【正式问题】\n请总结$/);
+  for (let i = 0; i < n - 1; i++) assert.doesNotMatch(batches[i], /【正式问题】/);
+  const joined = batches.join("\n");
+  for (let i = 0; i < 100; i++) assert.ok(joined.includes(`行${String(i).padStart(3, "0")}：`), `缺行 ${i}`);
+});
+
+test("runGeminiDesktop 同会话分批投喂：材料逐批提交并确认收妥，最后一批带正式问题，只取最后一轮回复，全程后台", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-gd-batch-"));
+  try {
+    const f = path.join(tmp, "大材料.md");
+    fs.writeFileSync(f, Array.from({ length: 100 }, (_, i) => `行${String(i).padStart(3, "0")}：${"料".repeat(12)}`).join("\n"), "utf8");
+    const app = makeFakeGeminiApp();
+    const { result, progress } = await collectDesktop(
+      runGeminiDesktop({
+        promptText: "请总结材料",
+        model: "neon",
+        thinking: "medium",
+        keepHistory: false,
+        uploadFiles: [f],
+        batchLimit: 800,
+        inlineLimit: 10_000,
+        execCua: app.execCua,
+        platform: "darwin",
+        ...fastDriverOpts
+      })
+    );
+    assert.equal(result.ok, true, result.reason);
+    assert.ok(result.batchCount >= 3, `batchCount=${result.batchCount}`);
+    assert.equal(result.body, app.reply);
+    assert.equal(result.tempVerified, true);
+    assert.match(progress, new RegExp(`切分为 ${result.batchCount} 批`));
+    const sets = app.calls.filter((c) => c.tool === "set_value").map((c) => c.args.value);
+    assert.equal(sets.length, result.batchCount);
+    sets.forEach((s) => assert.ok(s.length <= 800));
+    assert.match(sets[0], /分批投喂（第 1\//);
+    assert.match(sets[sets.length - 1], /【正式问题】\n请总结材料$/);
+    assert.equal(app.calls.filter((c) => c.tool === "click" && c.args.element_token === "s0:send").length, result.batchCount);
+    assert.equal(app.turns.length, result.batchCount, "必须在同一会话内逐批提交");
+    for (const c of app.calls.filter((x) => x.tool === "click")) assert.equal(c.args.delivery_mode, "background");
+    assert.ok(!JSON.stringify(app.calls).match(/foreground|bring_to_front/));
+
+    // 单批仍保持旧文案
+    const app2 = makeFakeGeminiApp();
+    const one = await collectDesktop(
+      runGeminiDesktop({ promptText: "问", uploadFiles: [f], inlineLimit: 100_000, execCua: app2.execCua, platform: "darwin", ...fastDriverOpts })
+    );
+    assert.equal(one.result.ok, true);
+    assert.equal(one.result.batchCount, 1);
+    assert.match(one.progress, /内联/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("extractXlsxText / extractPptxText：真实最小 ZIP+XML 离线提取（工作表名、单元格、实体解码、幻灯片按数字序与备注）", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-doc-ex-"));
+  try {
+    const xlsx = path.join(tmp, "表.xlsx");
+    const pptx = path.join(tmp, "稿.pptx");
+    makeXlsx(xlsx);
+    makePptx(pptx);
+    const xt = extractXlsxText(xlsx);
+    assert.match(xt, /### 工作表：销售表/);
+    assert.match(xt, /产品 \| 数量 & 单价/);
+    assert.match(xt, /苹果 \| 42 \| 备注X/);
+    assert.doesNotMatch(xt, /空表/);
+    const pt = extractPptxText(pptx);
+    assert.match(pt, /### 第 1 页\n第一页标题 & 要点\n> 备注：讲稿备注/);
+    assert.ok(pt.indexOf("### 第 2 页") > pt.indexOf("### 第 1 页"));
+    assert.ok(pt.indexOf("### 第 10 页") > pt.indexOf("### 第 2 页"));
+    assert.doesNotMatch(pt, /备注：讲稿备注 1/);
+    const sx = extractStructuredDocumentText(xlsx);
+    assert.equal(sx.ok, true);
+    assert.equal(sx.kind, "excel");
+    assert.equal(driverExtractStructured(pptx).kind, "ppt");
+    // 不支持 / 失败路径不抛异常
+    assert.equal(extractStructuredDocumentText(path.join(tmp, "图.png")).ok, false);
+    assert.equal(extractStructuredDocumentText(path.join(tmp, "旧.xls")).ok, false);
+    assert.equal(extractXlsxText(path.join(tmp, "不存在.xlsx")), "");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("extractPdfText 扫描件护栏（注入 JXA 结果）：无文字层判 scanned，绝不把空白当成功；路径走环境变量不拼进脚本", () => {
+  let seen = null;
+  const mk = (payload) => (cmd, args, opts) => {
+    seen = { cmd, args, opts };
+    return JSON.stringify(payload);
+  };
+  const scanned = extractPdfText("/tmp/带'引号\"的 路径.pdf", { platform: "darwin", execFileSyncFn: mk({ ok: true, pageCount: 3, pages: ["", " \n", "x"] }) });
+  assert.equal(scanned.ok, false);
+  assert.equal(scanned.scanned, true);
+  assert.equal(scanned.text, "");
+  assert.equal(seen.cmd, "/usr/bin/osascript");
+  assert.equal(seen.opts.env.PDF_PATH, "/tmp/带'引号\"的 路径.pdf");
+  assert.ok(!seen.args.join("\n").includes("带'引号"), "路径不得出现在脚本参数中");
+
+  const good = extractPdfText("/x.pdf", { platform: "darwin", execFileSyncFn: mk({ ok: true, pageCount: 2, pages: ["第一页的有效正文内容".repeat(4), ""] }) });
+  assert.equal(good.ok, true);
+  assert.match(good.text, /--- 第 1\/2 页 ---\n第一页/);
+  assert.doesNotMatch(good.text, /第 2\/2 页/);
+  assert.equal(extractPdfText("/x.pdf", { platform: "darwin", execFileSyncFn: mk({ ok: false, pageCount: 0, pages: [] }) }).scanned, false);
+  assert.equal(extractPdfText("/x.pdf", { platform: "linux" }).ok, false);
+  assert.equal(extractPdfText("/x.pdf", { platform: "darwin", execFileSyncFn: () => { throw new Error("boom"); } }).ok, false);
+  assert.equal(driverExtractPdfText === extractPdfText, true);
+});
+
+test("extractPdfText 真实 PDFKit：文字版提取成功，无字页判定为扫描件", { skip: process.platform !== "darwin" }, () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-pdf-real-"));
+  try {
+    const textPdf = path.join(tmp, "文字版.pdf");
+    const blankPdf = path.join(tmp, "空白.pdf");
+    fs.writeFileSync(textPdf, makeMiniPdf(PDF_TEXT));
+    fs.writeFileSync(blankPdf, makeMiniPdf(""));
+    const r = extractPdfText(textPdf);
+    assert.equal(r.ok, true, r.reason);
+    assert.match(r.text, /quick brown fox/);
+    assert.match(r.text, /--- 第 1\/1 页 ---/);
+    const b = extractPdfText(blankPdf);
+    assert.equal(b.ok, false);
+    assert.equal(b.scanned, true);
+    assert.equal(b.text, "");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("packProjectMaterials × planDesktopAttachments：xlsx/pptx/文字版 pdf 提取脱敏进材料包，扫描件拦截并回退网页版", () => {
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-pack-office-"));
+  const out = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-pack-office-out-"));
+  try {
+    const docs = path.join(work, "docs");
+    fs.mkdirSync(docs, { recursive: true });
+    makeXlsx(path.join(docs, "表.xlsx"));
+    makePptx(path.join(docs, "稿.pptx"));
+    fs.writeFileSync(path.join(docs, "文字版.pdf"), makeMiniPdf(PDF_TEXT));
+    fs.writeFileSync(path.join(docs, "扫描.pdf"), makeMiniPdf(""));
+    const isMac = process.platform === "darwin";
+
+    const packed = packProjectMaterials({ targets: [docs], cwd: work, title: "办公文档", archiveRoot: out });
+    const bundle = fs.readFileSync(packed.bundlePath, "utf8");
+    assert.match(bundle, /（Excel 表格提取）/);
+    assert.match(bundle, /（PPT 讲稿提取）/);
+    assert.match(bundle, /苹果 \| 42/);
+    assert.deepEqual(packed.uploadFiles, [packed.bundlePath], "已提取的办公文档不应再进入 directFiles");
+    if (isMac) {
+      assert.match(bundle, /（PDF 正文提取）/);
+      assert.match(bundle, /quick brown fox/);
+      assert.ok(packed.stats.skippedCount >= 1, "目录里的扫描件应记入 skipped");
+    }
+
+    // 显式单文件扫描件：保留原件直传兜底
+    if (isMac) {
+      const single = packProjectMaterials({ targets: [path.join(docs, "扫描.pdf")], cwd: work, title: "扫描", archiveRoot: out });
+      assert.equal(single.bundlePath, null);
+      assert.deepEqual(single.uploadFiles, [fs.realpathSync(path.join(docs, "扫描.pdf"))]);
+    }
+
+    // 桌面端规划：可提取 → 内联块；扫描件 → fallbackToWeb
+    const ok = planDesktopAttachments([path.join(docs, "表.xlsx")]);
+    assert.equal(ok.ok, true);
+    assert.match(ok.blocks[0].name, /表\.xlsx（提取正文）/);
+    assert.match(ok.blocks[0].text, /苹果/);
+    const scanned = planDesktopAttachments([path.join(docs, "扫描.pdf")], { extractDoc: () => ({ ok: false, scanned: true, reason: "疑似纯图片扫描件 PDF（无有效文字层）" }) });
+    assert.equal(scanned.ok, false);
+    assert.equal(scanned.fallbackToWeb, true);
+    assert.match(scanned.reason, /扫描件/);
+    const failed = planDesktopAttachments([path.join(docs, "旧.pdf")], { extractDoc: () => ({ ok: false, scanned: false, reason: "x" }) });
+    assert.match(failed.reason, /二进制|图片|PDF/);
+    const tooBig = planDesktopAttachments([path.join(docs, "表.xlsx")], { inlineLimit: 5 });
+    assert.match(tooBig.reason, /超过桌面端输入框可靠内联上限/);
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
+    fs.rmSync(out, { recursive: true, force: true });
+  }
+});
+
+test("executeWebGeminiDirect auto 因桌面端不可用回退网页版后，Carbon 连续罐头秒拒 → 自动降级 4 Hydrogen 高兜底成功；显式 web 不触发", async () => {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wg-hydrogen-"));
+  try {
+    const mkFactory = (setups, closed) => {
+      let attemptNum = 0;
+      return () => ({
+        async initialize() {},
+        async callTool() {},
+        async runScript(code) {
+          if (code.includes("browser.open")) {
+            attemptNum += 1;
+            const sepIdx = code.lastIndexOf("})(");
+            setups.push(JSON.parse(code.slice(sepIdx + 3, code.lastIndexOf(");"))));
+            return { ok: true, pageId: 300 + attemptNum, baselineCount: 0, actualPickerLine: setups[setups.length - 1].model === "hydrogen" ? "当前模式为“Hydrogen 高”" : "当前模式为“Carbon 高”", uploadedNames: [], notes: [] };
+          }
+          if (code.includes("message-content")) {
+            return attemptNum >= 3
+              ? { done: true, text: "这是 Hydrogen 给出的完整分析：先拆解问题，再给出方案。", url: "https://gemini.google.com/app/hydro" }
+              : { done: true, text: "我只是一个语言模型，不具备这方面的信息或能力", url: "https://gemini.google.com/app/ref" };
+          }
+          if (code.includes("page.close()")) {
+            const m = code.match(/browser\.page\((\d+)\)/);
+            if (m) closed.push(Number(m[1]));
+          }
+          return { ok: true };
+        }
+      });
+    };
+
+    const setups = [];
+    const closed = [];
+    const r = await runDirect({
+      cwd: workDir,
+      transport: "auto",
+      desktopChecker: async () => ({ available: false, reason: "附件是扫描件，桌面端无法处理" }),
+      desktopRunner: () => { throw new Error("不应调用"); },
+      clientFactory: mkFactory(setups, closed),
+      state: { role: "none", model: "carbon", thinking: "high", webSearch: false, keepHistory: false },
+      maxRefusalRetries: 1,
+      refusalRetryDelayMs: 5
+    });
+    assert.ok(r.done, "应完成");
+    assert.equal(setups.length, 3);
+    assert.equal(setups[0].model, "carbon");
+    assert.equal(setups[2].model, "hydrogen");
+    assert.equal(setups[2].thinking, "high");
+    assert.equal(setups[2].webSearch, false);
+    assert.match(setups[2].promptText, /【顾问说明/);
+    assert.match(r.progress, /自动降级为网页端可用档位「4 Hydrogen · 思考 高」/);
+    assert.equal(r.done.isRefusal, false);
+    assert.match(r.done.body, /Hydrogen 给出的完整分析/);
+    assert.match(r.done.actualLabel, /Hydrogen/);
+    assert.ok(closed.includes(302), "被拒答的临时标签页应关闭");
+
+    // 显式 transport=web：沿用原有行为，不降级
+    const setupsWeb = [];
+    const rWeb = await runDirect({
+      cwd: workDir,
+      transport: "web",
+      clientFactory: mkFactory(setupsWeb, []),
+      state: { role: "none", model: "carbon", thinking: "high", webSearch: false, keepHistory: false },
+      maxRefusalRetries: 1,
+      refusalRetryDelayMs: 5
+    });
+    assert.equal(setupsWeb.length, 2);
+    assert.ok(setupsWeb.every((s) => s.model === "carbon"));
+    assert.doesNotMatch(rWeb.progress, /Hydrogen/);
+    assert.equal(rWeb.done.isRefusal, true);
+
+    // allowWebHydrogenFallback=false 同样关闭
+    const setupsOff = [];
+    await runDirect({
+      cwd: workDir,
+      transport: "auto",
+      allowWebHydrogenFallback: false,
+      desktopChecker: async () => ({ available: false, reason: "不可用" }),
+      clientFactory: mkFactory(setupsOff, []),
+      state: { role: "none", model: "neon", thinking: "high", webSearch: false, keepHistory: false },
+      maxRefusalRetries: 0,
+      refusalRetryDelayMs: 5
+    });
+    assert.equal(setupsOff.length, 1);
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
 test("createOutsourceStore 与 /web-gemini 指令：transport 透传与状态展示（desktop / transport=web / transport auto）", async () => {
   const store = createOutsourceStore();
   const updated = store.update("s1", { enabled: true, transport: "desktop" });
