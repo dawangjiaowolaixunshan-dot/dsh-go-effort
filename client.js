@@ -804,6 +804,24 @@ window.__ModuleLoader__.load({
         const comps = createOutsourceComponents();
         const disposers = [];
 
+        if (typeof window !== "undefined" && typeof window.EventSource === "function") {
+          try {
+            const es = new window.EventSource("/api/dsh-go-effort/host-reload-stream");
+            es.addEventListener("reload", () => {
+              try {
+                window.location.reload();
+              } catch {}
+            });
+            disposers.push(() => {
+              try {
+                es.close();
+              } catch {}
+            });
+          } catch (err) {
+            console.warn("[dsh-go-effort] failed to connect host-reload-stream:", err);
+          }
+        }
+
         if (comps && ctx?.slots && typeof ctx.slots.inject === "function" && typeof ctx.slots.register === "function") {
           try {
             const offRight = ctx.slots.inject("conversation.input.right", () =>

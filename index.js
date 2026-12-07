@@ -22,6 +22,17 @@ import {
   buildOutsourceSystemReminder,
   hasRealUserInput
 } from "./outsource.js";
+import {
+  HOST_OPS_API_PATH,
+  HOST_RELOAD_STREAM_PATH,
+  createHostOpsController
+} from "./host-ops.js";
+
+export {
+  HOST_OPS_API_PATH,
+  HOST_RELOAD_STREAM_PATH,
+  createHostOpsController
+};
 
 export {
   OUTSOURCE_API_PATH,
@@ -856,6 +867,7 @@ export function apply(ctx, entryConfig = {}) {
   const outsourceDirectQueue = createDirectTurnQueue();
   const offOutsourcePreStep = installOutsourcePreStepHook(ctx, outsourceStore, writeLog, outsourceDirectQueue);
   const offOutsourceLlmStream = installOutsourceLlmStreamHook(ctx, outsourceStore, outsourceDirectQueue, { writeLog });
+  const hostOps = createHostOpsController({ ctx, writeLog });
 
   const commandDisposers = [];
   let commandsSvc = null;
@@ -1106,6 +1118,15 @@ export function apply(ctx, entryConfig = {}) {
     });
     registeredCmds.push("/title");
 
+    // Host maintenance slash command (/dsh-host status | reload | restart [force])
+    safeRegister({
+      name: "dsh-host",
+      description: "查看电脑端 DSH 版本与更新、刷新桌面界面或安全重启电脑端",
+      input: { hint: "[status | reload | restart | restart force]" },
+      handler: (invocation) => hostOps.handleSlashCommand(invocation)
+    });
+    registeredCmds.push("/dsh-host");
+
     writeLog("commands registered", { registeredCmds, hasNativeCompact: hasCompact });
   } else {
     writeLog("ctx.commands unavailable; slash commands skipped");
@@ -1118,6 +1139,35 @@ export function apply(ctx, entryConfig = {}) {
       if (!webServer || typeof webServer.register !== "function") {
         writeLog("outsource route: webServer unavailable");
         return;
+      }
+      if (!globalThis.__DSH_GO_EFFORT_HOST_OPS_ROUTE__) {
+        globalThis.__DSH_GO_EFFORT_HOST_OPS_ROUTE__ = true;
+        const disposeHostOps = webServer.register({
+          kind: "exact",
+          path: HOST_OPS_API_PATH,
+          handler: (req, res) => void hostOps.handleHttpRequest(req, res)
+        });
+        const disposeHostReloadStream = webServer.register({
+          kind: "exact",
+          path: HOST_RELOAD_STREAM_PATH,
+          handler: (req, res) => hostOps.handleReloadStream(req, res)
+        });
+        writeLog("host-ops HTTP routes mounted", {
+          paths: [HOST_OPS_API_PATH, HOST_RELOAD_STREAM_PATH],
+          port: webServer.port ?? null
+        });
+        sub.effect?.(() => () => {
+          globalThis.__DSH_GO_EFFORT_HOST_OPS_ROUTE__ = false;
+          try {
+            if (typeof disposeHostOps === "function") disposeHostOps();
+            else disposeHostOps?.dispose?.();
+          } catch {}
+          try {
+            if (typeof disposeHostReloadStream === "function") disposeHostReloadStream();
+            else disposeHostReloadStream?.dispose?.();
+          } catch {}
+          hostOps.dispose();
+        });
       }
       if (globalThis.__DSH_GO_EFFORT_OUTSOURCE_ROUTE__) {
         writeLog("outsource route: already mounted");
@@ -1276,6 +1326,7 @@ export function apply(ctx, entryConfig = {}) {
   }
 
   ctx.effect?.(() => () => {
+    try { hostOps.dispose(); } catch {}
     try { offOutsourceLlmStream?.(); } catch {}
     try { offOutsourcePreStep?.(); } catch {}
     if (quotaDebounce) clearTimeout(quotaDebounce);
