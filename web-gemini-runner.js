@@ -6,12 +6,15 @@ import path from "node:path";
 import {
   runGeminiDesktop,
   checkGeminiDesktopAvailable,
+  DESKTOP_INLINE_LIMIT_CHARS,
   extractWordOrRtfText as driverExtractWordOrRtfText,
   extractXlsxText,
   extractPptxText,
   extractPdfText,
   extractStructuredDocumentText as driverExtractStructuredDocumentText
 } from "./gemini-desktop-driver.js";
+
+export const DESKTOP_SAFE_PACK_CHARS = Math.max(100_000, DESKTOP_INLINE_LIMIT_CHARS - 40_000);
 
 export { extractXlsxText, extractPptxText, extractPdfText };
 
@@ -91,6 +94,8 @@ const CODE_FILE_RE =
 const SRC_DIR_RE = /(^|\/)(lib|src|server|web|shared|app)\//i;
 const CORE_LIB_SRC_DIR_RE = /(^|\/)(lib|src|server|web|shared)\//i;
 const LOW_PRIORITY_DIR_RE = /(^|\/)(assets|examples?|fixtures?|__fixtures__|test|tests|__tests__|mocks?)\//i;
+const REFERENCE_ARCHIVE_DIR_RE = /(^|\/)[^/]*(引用法规|法规汇编|标准原文|原文汇编|参考资料|参考文档|参考标准|references?)[^/]*\//i;
+const REFERENCE_ASK_HINT_RE = /(法规原文|标准原文|逐条对照法规|引用法规原文)/i;
 const GENERATED_CODE_RE = /\.(g|freezed|gen)\.dart$/i;
 const CONNECTIVITY_HINT_RE = /(连不上|重连|断连|断网|掉线|弱网|软冷启|后台|relay|webrtc|socket|连接)/i;
 const CONNECTIVITY_PATH_RE = /(reconnect|relay|webrtc|connect|transport|lifecycle|heartbeat|keepalive|socket|remote|network|watchdog|resume)/i;
@@ -594,6 +599,7 @@ export function packProjectMaterials({
   title = "项目分析",
   promptHint = "",
   maxBytes = 1.8 * 1024 * 1024,
+  maxChars = 0,
   maxSingleFileBytes = 1.5 * 1024 * 1024,
   archiveRoot = ""
 } = {}) {
@@ -797,6 +803,7 @@ export function packProjectMaterials({
   }
 
   const boostConnectivityPaths = CONNECTIVITY_HINT_RE.test(hintStr);
+  const needsReferenceOriginals = REFERENCE_ASK_HINT_RE.test(hintStr);
 
   filteredCandidates.sort((a, b) => {
     const rank = (item) => {
@@ -818,6 +825,8 @@ export function packProjectMaterials({
       let score;
       if (item.kind === "html-snapshot") {
         score = 10;
+      } else if (!needsReferenceOriginals && REFERENCE_ARCHIVE_DIR_RE.test(relPosix)) {
+        score = 9.5;
       } else if (LOW_PRIORITY_DIR_RE.test(lower) || GENERATED_CODE_RE.test(lower)) {
         score = 9;
       } else if (CORE_LIB_SRC_DIR_RE.test(lower) && CODE_FILE_RE.test(lower)) {
@@ -873,7 +882,9 @@ export function packProjectMaterials({
       ""
     ];
     const overflowLineReserve = 128;
-    let usedBytes = Buffer.byteLength(baseHeaderLines.join("\n"), "utf8") + overflowLineReserve;
+    const baseHeaderText = baseHeaderLines.join("\n");
+    let usedBytes = Buffer.byteLength(baseHeaderText, "utf8") + overflowLineReserve;
+    let usedChars = baseHeaderText.length + overflowLineReserve;
     const includedEntries = [];
 
     for (let i = 0; i < filteredCandidates.length; i++) {
@@ -909,11 +920,13 @@ export function packProjectMaterials({
       const indexLine = `${seqNum}. \`${rel}\`${f.kind === "docx" ? "（Word 正文提取）" : f.kind === "office" ? `（${OFFICE_KIND_LABEL[f.docKind] || "正文提取"}）` : f.kind === "html-snapshot" ? "（网页正文精简）" : ""}`;
       const block = `\n---\n## 文件 ${seqNum}：\`${rel}\`\n\n${formatMarkdownCodeFence(cleanText, ext)}\n`;
       const deltaBytes = Buffer.byteLength(`${indexLine}\n`, "utf8") + Buffer.byteLength(`${block}\n`, "utf8");
-      if (usedBytes + deltaBytes > maxBytes) {
+      const deltaChars = indexLine.length + 1 + block.length + 1;
+      if (usedBytes + deltaBytes > maxBytes || (maxChars > 0 && usedChars + deltaChars > maxChars)) {
         truncatedFiles.push(rel);
         continue;
       }
       usedBytes += deltaBytes;
+      usedChars += deltaChars;
       redactedCount += count;
       includedEntries.push({ rel, indexLine, block, kind: f.kind });
       includedFiles.push(rel);
@@ -948,6 +961,13 @@ export function packProjectMaterials({
     warnings.push(`随附上传文件数量达 ${uploadFiles.length} 个（超过建议上限 10 个），网页端可能拒绝或截断，建议精简范围。`);
   }
 
+  let bundleChars = 0;
+  if (bundlePath && fs.existsSync(bundlePath)) {
+    try {
+      bundleChars = fs.readFileSync(bundlePath, "utf8").length;
+    } catch {}
+  }
+
   return {
     taskDir,
     bundlePath,
@@ -958,6 +978,8 @@ export function packProjectMaterials({
       includedDocxCount,
       includedHtmlSnapshotCount,
       includedTopFiles: includedFiles.slice(0, 6),
+      bundleChars,
+      cappedForDesktop: Boolean(maxChars > 0 && truncatedFiles.length > 0),
       directCount: directFiles.length,
       skippedCount: skipped.length,
       truncatedCount: truncatedFiles.length,
@@ -3223,7 +3245,8 @@ export async function* executeWebGeminiDirect({
         targets: attachDecision.targets,
         cwd,
         title: path.basename(cwd || "项目分析"),
-        promptHint: packPromptHint
+        promptHint: packPromptHint,
+        ...(transportMode !== "web" ? { maxChars: DESKTOP_SAFE_PACK_CHARS } : {})
       });
       for (const f of packResult.uploadFiles) uploadFiles.push(f);
       const sizeKb = Math.max(1, Math.round((packResult.stats.bundleBytes || 0) / 1024));
@@ -3234,7 +3257,9 @@ export async function* executeWebGeminiDirect({
           (packResult.stats.includedDocxCount > 0 ? `，含 ${packResult.stats.includedDocxCount} 份 Word 正文` : "") +
           (packResult.stats.directCount > 0 ? ` + ${packResult.stats.directCount} 份原件` : "") +
           (packResult.stats.redactedCount > 0 ? `，已脱敏 ${packResult.stats.redactedCount} 处` : "") +
-          (packResult.stats.truncatedCount > 0 ? `，超容略过 ${packResult.stats.truncatedCount} 份` : "") +
+          (packResult.stats.truncatedCount > 0
+            ? `，超容略过 ${packResult.stats.truncatedCount} 份${packResult.stats.cappedForDesktop ? "低优先级参考文件以适配官方桌面端" : ""}`
+            : "") +
           `）${topPreview ? ` · 含：${topPreview}${packResult.stats.includedCount > 4 ? " 等" : ""}` : ""}。\n`
       };
     }
@@ -3672,9 +3697,13 @@ export async function* executeWebGeminiDirect({
               yield { kind: "progress", text: `✅ 刷新后恢复检测到输出，继续抓取完整正文…\n` };
               continue;
             }
+            const curUrl = reloadCheck?.url || pollRes.url || "";
+            const noChatIdCreated = !/\/app\/[a-z0-9]+/i.test(curUrl);
             const failReason = pollRes.stuckSearching
               ? "Google 网页端在「正在搜索网络」阶段发生静默断流（刷新后无输出，历史记录可能显示审核失败）。建议**关闭「联网搜索」开关**后重试，审核本地大项目时通常无需联网。"
-              : "Google 网页端本次请求发生静默中断（停止按钮已消失且刷新后无正文），已立即止损避免白等。建议重试或关闭「联网搜索」后再发。";
+              : (!effectiveWebSearch && noChatIdCreated
+                ? "Google 网页端本次请求在深度思考阶段被服务端静默掐断（未生成对话记录且刷新后无正文；本次已关闭联网，大概率因随附材料体积过大或含高敏词条触发网页端超时/风控）。建议精简附带文件或改走官方桌面端。"
+                : "Google 网页端本次请求发生静默中断（停止按钮已消失且刷新后无正文），已立即止损避免白等。建议重试或关闭「联网搜索」后再发。");
             yield {
               kind: "blocked",
               reason: failReason,

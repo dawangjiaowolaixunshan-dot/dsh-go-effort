@@ -3095,3 +3095,29 @@ test("extractLatestAssistantReply 精准消重 Markdown 标题、含 <br> 表格
   const out = extractLatestAssistantReply(state);
   assert.equal(out, fullMd);
 });
+
+test("packProjectMaterials 按 maxChars 裁剪低优先级参考法规目录以保官方桌面端直通", () => {
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "wg-cap-work-"));
+  const out = fs.mkdtempSync(path.join(os.tmpdir(), "wg-cap-out-"));
+  try {
+    const refDir = path.join(work, "03_引用法规与标准原文汇编");
+    fs.mkdirSync(refDir, { recursive: true });
+    fs.writeFileSync(path.join(work, "核心评审报告.md"), "# 核心报告\n" + "核心业务成果内容。".repeat(200), "utf8");
+    fs.writeFileSync(path.join(refDir, "公开法规全文.txt"), "公开法规条文内容。".repeat(600), "utf8");
+    const packed = packProjectMaterials({
+      targets: [work],
+      cwd: work,
+      title: "裁剪测试",
+      promptHint: "审核本工作区工作成果",
+      maxChars: 3500,
+      archiveRoot: out
+    });
+    assert.equal(packed.stats.cappedForDesktop, true);
+    assert.ok(packed.stats.bundleChars <= 3600, `bundleChars=${packed.stats.bundleChars}`);
+    assert.ok(packed.stats.includedTopFiles.some((f) => f.includes("核心评审报告.md")));
+    assert.equal(packed.stats.truncatedCount, 1);
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
+    fs.rmSync(out, { recursive: true, force: true });
+  }
+});
