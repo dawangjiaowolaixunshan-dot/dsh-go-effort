@@ -170,12 +170,19 @@ export function isGenerating(els) {
 
 const DISCLAIMER_RE = /Gemini\s*是一款\s*AI\s*工具|Gemini can make mistakes|Temporary chats don/i;
 
-// 比较用归一化：去掉行首列表序号 / 项目符号与 Markdown 标记，使“纯文本版”与“带 Markdown 版”可互相识别为同一段
+// 比较用归一化：去掉 <br>、Markdown 表格分隔行与管道符、标题 #、列表序号/项目符号与 Markdown 标记，使“纯文本版/纯文本表格”与“带 Markdown 版”可互相识别
 function stripForCompare(s) {
   return norm(s)
-    .replace(/(^|\n)[ \t]*(?:\d+[.)、]|[-*•])[ \t]+/g, "$1")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/^[ \t]*\|?(?:[ \t]*:?-{3,}:?[ \t]*\|)+[ \t]*:?-{3,}:?[ \t]*\|?[ \t]*$/gm, "")
+    .replace(/\|/g, "\n")
+    .replace(/(^|\n)[ \t]*#{1,6}[ \t]*/g, "$1")
+    .replace(/(^|\n)[ \t]*(?:>\s*)*(?:\d+[.)、]|[-*•])[ \t]+/g, "$1")
     .replace(/[*_`#>\s]/g, "");
 }
+
+// 代码块顶栏语言标签（如 Plaintext / Bash / Python），当已有带围栏的完整正文时不应混入正文
+const CODE_LANG_CHIP_RE = /^[A-Za-z][A-Za-z0-9_+.#-]{0,19}$/;
 
 /** 清洗桌面端正文：去零宽字符、列表行首多余空格、多余空行。 */
 export function cleanDesktopBody(text) {
@@ -190,7 +197,8 @@ export function cleanDesktopBody(text) {
 
 /**
  * 提取“本轮最新助手回复”：最后一条用户标题之后的静态文本 / 分组 / 文本区，
- * 以 frame.y 排序，剔除免责声明、思考摘要按钮，去除被更完整（含 Markdown）条目覆盖的重复片段。
+ * 以 frame.y 排序，剔除免责声明、思考摘要按钮与代码块语言标签芯片，
+ * 并去除被更完整（含 Markdown）条目覆盖的纯文本/表格/含内嵌占位符（\uFFFC）重复片段。
  */
 export function extractLatestAssistantReply(state) {
   const { els, obs } = state;
@@ -203,24 +211,35 @@ export function extractLatestAssistantReply(state) {
   els.forEach((e, i) => {
     if (i <= lastIdx) return;
     if (!["AXStaticText", "AXTextArea", "AXGroup"].includes(e.role)) return;
-    const t = norm(e.value ?? e.label ?? "");
-    if (t.trim()) pieces.push({ y: Number(e.frame?.y ?? 0), text: t, order: i });
+    const raw = String(e.value ?? e.label ?? "");
+    const t = norm(raw);
+    if (t.trim()) pieces.push({ y: Number(e.frame?.y ?? 0), text: t, raw, role: e.role, order: i });
   });
   for (const o of obs) {
     if (!["AXStaticText", "AXTextArea", "AXGroup"].includes(o.role)) continue;
     if (Number(o.frame?.y ?? 0) < baseY) continue;
     if (Number(o.frame?.x ?? 1000) < 300) continue; // 侧栏
-    const t = norm(o.value ?? o.label ?? "");
-    if (t.trim()) pieces.push({ y: Number(o.frame?.y ?? 0), text: t, order: 100000 });
+    const raw = String(o.value ?? o.label ?? "");
+    const t = norm(raw);
+    if (t.trim()) pieces.push({ y: Number(o.frame?.y ?? 0), text: t, raw, role: o.role, order: 100000 });
   }
   const kept = pieces.filter((p) => !DISCLAIMER_RE.test(p.text));
-  const compact = kept.map((p) => ({ ...p, cmp: stripForCompare(p.text) }));
-  // 被更长条目包含的片段丢弃；内容相同时保留原文更长者（带 Markdown 标记），再相同保留先出现者
+  const hasFencedBlock = kept.some((p) => p.text.includes("```"));
+  const compact = kept
+    .filter((p) => !(hasFencedBlock && p.role === "AXStaticText" && CODE_LANG_CHIP_RE.test(p.text.trim())))
+    .map((p) => {
+      const cmp = stripForCompare(p.text);
+      const parts = p.raw.includes("\ufffc")
+        ? p.raw.split("\ufffc").map((seg) => stripForCompare(seg)).filter(Boolean)
+        : [cmp];
+      return { ...p, cmp, parts };
+    });
+  // 被更长条目覆盖的片段丢弃（支持按 \uFFFC 拆段覆盖判断）；内容相同时保留原文更长者（带 Markdown 标记），再相同保留先出现者
   const uniq = compact.filter((p, i) =>
     !compact.some(
       (q, j) =>
         j !== i &&
-        ((q.cmp.length > p.cmp.length && q.cmp.includes(p.cmp)) ||
+        ((q.cmp.length > p.cmp.length && (q.cmp.includes(p.cmp) || (p.parts.length > 0 && p.parts.every((seg) => q.cmp.includes(seg))))) ||
           (q.cmp === p.cmp && (q.text.length > p.text.length || (q.text.length === p.text.length && j < i))))
     )
   );

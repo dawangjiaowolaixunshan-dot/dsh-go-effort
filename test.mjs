@@ -3062,3 +3062,36 @@ test("findPopoverButton 仅在 AXPopover 子树内匹配，绝不误点侧栏含
   const hit = findPopoverButton(els, (l) => l.includes("Carbon"));
   assert.equal(hit?.element_token, "s0:302");
 });
+
+test("extractLatestAssistantReply 精准消重 Markdown 标题、含 <br> 表格、\\uFFFC 占位符碎片与代码语言芯片", async () => {
+  const { extractLatestAssistantReply } = await import("./gemini-desktop-driver.js");
+  const fullMd = [
+    "## 1. 目标与范围",
+    "本规划面向**双子星**体系。",
+    "| 阶段 | 指标 |",
+    "|---|---|",
+    "| Phase 1 | 1. 耗时 ≤ 3 秒；<br>2. 泄露数 = 0。 |",
+    "## 2. 验收命令",
+    "```bash",
+    "echo ok",
+    "```"
+  ].join("\n");
+  const state = {
+    els: [
+      { role: "AXTextArea", label: "通过临时对话提问" },
+      { role: "AXHeading", label: "请给出规划", frame: { x: 600, y: 100 } },
+      // 纯文本标题碎片（无 ##）
+      { role: "AXTextArea", value: "1. 目标与范围\n本规划面向双子星体系。", frame: { x: 635, y: 120 } },
+      // 纯文本表格碎片（换行拼接）
+      { role: "AXTextArea", value: "阶段\n指标\nPhase 1\n1. 耗时 ≤ 3 秒；\n2. 泄露数 = 0。", frame: { x: 525, y: 200 } },
+      // 含 \uFFFC 占位符的纯文本碎片
+      { role: "AXTextArea", value: "2. 验收命令\n\ufffc", frame: { x: 635, y: 350 } }
+    ],
+    obs: [
+      { role: "AXGroup", value: fullMd, frame: { x: 525, y: 120 } },
+      { role: "AXStaticText", value: "Bash", frame: { x: 667, y: 360 } }
+    ]
+  };
+  const out = extractLatestAssistantReply(state);
+  assert.equal(out, fullMd);
+});
