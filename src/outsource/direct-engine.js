@@ -709,7 +709,7 @@ export async function* executeWebGeminiDirect({
   extraStreamingRounds = 4,
   pollWindowMs = 42_000,
   streamChunks = true,
-  streamChunkMs = 3_500,
+  streamChunkMs = 1_500,
   maxRefusalRetries = 1,
   refusalRetryDelayMs = 3_000,
   maxStreamErrorRetries = 1,
@@ -981,11 +981,11 @@ export async function* executeWebGeminiDirect({
     let finalKeepHistory = effectiveKeepHistory;
     let finalContinueUrl = resolvedContinueUrl;
     let streamedEmitted = "";
-    const STREAM_UNLOCK_MIN_CHARS = 180;
+    const STREAM_UNLOCK_MIN_CHARS = 60;
     const emitSafeDelta = (snapshotText) => {
       if (!streamChunks) return null;
       const cleanedSnap = cleanExtractedGeminiBody(snapshotText || "", []);
-      if (cleanedSnap.length < STREAM_UNLOCK_MIN_CHARS) return null;
+      if (cleanedSnap.length < STREAM_UNLOCK_MIN_CHARS || isGenericWebGeminiRefusal(cleanedSnap)) return null;
       const { delta, emitted } = computeSafeStreamDelta(streamedEmitted, cleanedSnap);
       if (delta) {
         streamedEmitted = emitted;
@@ -1243,7 +1243,8 @@ export async function* executeWebGeminiDirect({
               baselineCount: setupRes.baselineCount ?? 0,
               maxWaitMs: pollWindowMs,
               streamChunkMs: streamChunks ? streamChunkMs : 0,
-              lastReportedLen: lastPartialLen
+              lastReportedLen: lastPartialLen,
+              lastThought: lastThoughtReported
             }),
             { timeout: Math.min(58_000, pollWindowMs + 14_000), maxChars: 145_000, signal }
           );
@@ -1263,6 +1264,22 @@ export async function* executeWebGeminiDirect({
             done = true;
             break;
           }
+          if (pollRes?.streaming && pollRes.thinkingHeartbeat) {
+            const thoughtText = String(pollRes.thoughtPreview || "").trim();
+            const hasNewThought = Boolean(thoughtText && thoughtText !== lastThoughtReported);
+            if (hasNewThought) lastThoughtReported = thoughtText;
+            if (hasNewThought || Date.now() - lastHeartbeatAt >= 12_000) {
+              lastHeartbeatAt = Date.now();
+              const elapsedSec = Math.round((Date.now() - execStartedAt) / 1000);
+              yield {
+                kind: "progress",
+                text: hasNewThought
+                  ? `🧠 网页版 ${actualLabel} 思考中（${elapsedSec}s）：${thoughtText.slice(0, 72)}\n`
+                  : `⏳ 网页版 ${actualLabel} 深度思考中（已用时 ${elapsedSec} 秒）…\n`
+              };
+            }
+            continue;
+          }
           if (pollRes?.streaming && pollRes.partialText) {
             const cleanedPartial = cleanExtractedGeminiBody(pollRes.partialText, setupRes.uploadedNames);
             const curLen = cleanedPartial.length || Number(pollRes.partialLen || 0);
@@ -1275,12 +1292,12 @@ export async function* executeWebGeminiDirect({
             if (delta) {
               yield { kind: "delta", text: delta };
               lastHeartbeatAt = Date.now();
-            } else if (Date.now() - lastHeartbeatAt >= 20_000) {
+            } else if (Date.now() - lastHeartbeatAt >= 8_000) {
               lastHeartbeatAt = Date.now();
               const elapsedSec = Math.round((Date.now() - execStartedAt) / 1000);
               yield {
                 kind: "progress",
-                text: `⏳ 网页版 ${actualLabel} 正在流式生成中（已用时 ${elapsedSec} 秒 · 已生成约 ${curLen} 字）…\n`
+                text: `✍️ 网页版 ${actualLabel} 正在吐字（已用时 ${elapsedSec} 秒 · 已生成约 ${curLen} 字）…\n`
               };
             }
             continue;

@@ -3227,6 +3227,12 @@ test("computeSafeStreamDelta 与 computeFinalStreamTail 绝不劈断未闭合代
   const tail2 = computeFinalStreamTail(r2.emitted, upgradedFinal);
   assert.ok(tail2.includes("## 总结"), "应补齐后续未输出内容");
   assert.ok(!tail2.includes("## 第一节"), "绝不重复打印已经流出的前文");
+
+  // 流式过程中若前文某处被 Gemini 前端动态重排（加粗/改空格），仍能通过尾部锚点继续流式吐字，绝不卡成闷机子
+  const reRenderedSnap = `${r2.emitted.replace("完整说明", "**完整说明**")}\n\n## 第三节\n这里继续实时流式吐出的新段落内容。\n\n尾行缓冲`;
+  const r3 = computeSafeStreamDelta(r2.emitted, reRenderedSnap);
+  assert.ok(r3.delta.includes("## 第三节"), "前文重排后必须继续流式吐出新段落");
+  assert.ok(!r3.delta.includes("## 第一节"), "绝不重复吐出前文");
 });
 
 test("doesPickerLineMatchTarget 精准校验网页模式选择器中英文回读", async () => {

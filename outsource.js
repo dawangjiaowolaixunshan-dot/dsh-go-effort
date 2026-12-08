@@ -946,7 +946,7 @@ export async function* streamDirectWebGeminiTurn(ticket, llmOptions, deps = {}) 
         const startT = ensureTextBlockOpen();
         if (startT) yield startT;
         streamedBodyAcc += ev.text;
-        for (const part of splitTextForStreaming(ev.text, 160)) {
+        for (const part of splitTextForStreaming(ev.text, 40)) {
           yield { type: "text-delta", index: blockIdx, text: part };
         }
       } else if (ev.kind === "done") {

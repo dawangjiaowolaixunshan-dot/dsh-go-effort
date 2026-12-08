@@ -357,6 +357,25 @@ export function computeSafeStreamDelta(prevEmitted, fullSnapshot) {
       emitted: safePrefix
     };
   }
+  // When Gemini Web re-renders earlier DOM formatting (bold/spacing/citations) mid-stream,
+  // recover seamlessly via tail-anchor matching so live streaming never stalls.
+  if (prev && safePrefix.length > prev.length) {
+    const trimmedPrev = prev.trimEnd();
+    for (const win of [64, 36, 18]) {
+      if (trimmedPrev.length < win) continue;
+      const anchor = trimmedPrev.slice(-win);
+      const idx = safePrefix.lastIndexOf(anchor);
+      if (idx >= 0) {
+        const after = safePrefix.slice(idx + anchor.length);
+        if (after.length > 0) {
+          return {
+            delta: prev.endsWith("\n") ? after.replace(/^\n/, "") : after,
+            emitted: safePrefix
+          };
+        }
+      }
+    }
+  }
   return { delta: "", emitted: prev };
 }
 
@@ -789,6 +808,7 @@ export function buildPollAndExtractRunCode({
   maxWaitMs = 42_000,
   streamChunkMs = 0,
   lastReportedLen = 0,
+  lastThought = "",
   preferNativeCopy = true
 }) {
   const argJson = JSON.stringify({
@@ -797,6 +817,7 @@ export function buildPollAndExtractRunCode({
     maxWaitMs: Number(maxWaitMs),
     streamChunkMs: Math.max(0, Number(streamChunkMs) || 0),
     lastReportedLen: Math.max(0, Number(lastReportedLen) || 0),
+    lastThought: String(lastThought || ""),
     preferNativeCopy: Boolean(preferNativeCopy),
     resultBegin: RESULT_BEGIN,
     resultEnd: RESULT_END
@@ -1212,11 +1233,12 @@ export function buildPollAndExtractRunCode({
           emptyIdleHits = 0;
           lastText = curText;
           stableHits = 0;
+          const elapsed = Date.now() - startAt;
           if (
             ARG.streamChunkMs > 0 &&
             st.hasNewResponse &&
-            curText.length > ARG.lastReportedLen + 40 &&
-            Date.now() - startAt >= ARG.streamChunkMs
+            curText.length > ARG.lastReportedLen + 20 &&
+            elapsed >= ARG.streamChunkMs
           ) {
             return pack({
               ok: true,
@@ -1231,8 +1253,30 @@ export function buildPollAndExtractRunCode({
               partialText: curText
             });
           }
+          // During deep thinking before prose starts, return live thought updates every ~6s instead of blocking 42s
+          const curThought = String(st.thoughtPreview || "").trim();
+          if (
+            ARG.streamChunkMs > 0 &&
+            curText.length === 0 &&
+            st.isGenerating &&
+            ((curThought && curThought !== ARG.lastThought && elapsed >= 1500) || elapsed >= 6000)
+          ) {
+            return pack({
+              ok: true,
+              done: false,
+              streaming: true,
+              thinkingHeartbeat: true,
+              pageId: ARG.pageId,
+              url: st.url || "",
+              isGenerating: true,
+              thinkingActive: Boolean(st.thinkingActive),
+              thoughtPreview: curThought,
+              partialLen: 0,
+              partialText: ""
+            });
+          }
         }
-        await page.waitForTime(1200);
+        await page.waitForTime(ARG.streamChunkMs > 0 ? 700 : 1200);
       }
 
       const finalSt = await readState();
