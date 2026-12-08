@@ -9,8 +9,10 @@ window.__ModuleLoader__.load({
     const inject = ["slots"];
 
     const API_PATH = "/api/dsh-go-effort/outsource";
+    const EFFORT_API_PATH = "/api/dsh-go-effort/effort-mode";
     const STYLE_ID = "dsh-go-effort-outsource-style";
     const SYNC_EVENT = "dsh-go-effort:outsource-updated";
+    const EFFORT_SYNC_EVENT = "dsh-go-effort:effort-updated";
 
     const FALLBACK_ROLES = [
       { id: "none", label: "自由", desc: "原样直聊" },
@@ -956,7 +958,162 @@ window.__ModuleLoader__.load({
         );
       }
 
-      return { WebGeminiComposerPill, WebGeminiModelOption };
+      function renderBoltIcon(h, size = 13) {
+        return h(
+          "svg",
+          {
+            width: size,
+            height: size,
+            viewBox: "0 0 24 24",
+            fill: "none",
+            stroke: "currentColor",
+            strokeWidth: "2",
+            strokeLinecap: "round",
+            strokeLinejoin: "round",
+            style: { flexShrink: 0 },
+          },
+          h("polygon", { points: "13 2 3 14 12 14 11 22 21 10 12 10 13 2" }),
+        );
+      }
+
+      const EFFORT_ZH_MAP = {
+        low: "低档",
+        medium: "中档",
+        high: "高档",
+        xhigh: "超高档",
+        max: "极高档",
+        minimal: "极低档",
+        none: "关闭",
+        off: "关闭",
+      };
+
+      function formatSmartEffortTitle(state) {
+        const smartOn = Boolean(state?.smartEnabled);
+        const mode = String(state?.mode || "auto").toLowerCase();
+        const last = state?.lastDecision || null;
+        if (smartOn) {
+          if (last && last.effort) {
+            const effLabel = EFFORT_ZH_MAP[String(last.effort).toLowerCase()] || last.effort;
+            const detail = last.reason ? ` · ${last.reason}` : "";
+            return `已开启智能思考（上轮自动选：${effLabel}${detail}），点击关闭`;
+          }
+          return "已开启智能思考：按任务难易、报错与 5 分钟热缓存自动升降档位，点击关闭";
+        }
+        if (mode && mode !== "auto") {
+          const effLabel = EFFORT_ZH_MAP[mode] || mode;
+          return `当前手动锁定思考档位（${effLabel}），点击一键切换为智能思考`;
+        }
+        return "智能思考已关闭（当前按所选模型档位直出），点击一键开启";
+      }
+
+      function SmartEffortComposerPill() {
+        const [state, setState] = useState({ mode: "auto", smartEnabled: false, lastDecision: null });
+        const [busy, setBusy] = useState(false);
+
+        const fetchMode = useCallback(async () => {
+          try {
+            const res = await fetch(EFFORT_API_PATH, {
+              method: "GET",
+              credentials: "same-origin",
+              cache: "no-store",
+            });
+            if (!res.ok) return;
+            const json = await res.json();
+            if (json && json.ok) {
+              setState({
+                mode: json.mode || "auto",
+                smartEnabled: Boolean(json.smartEnabled),
+                lastDecision: json.lastDecision || null,
+              });
+            }
+          } catch {}
+        }, []);
+
+        useEffect(() => {
+          fetchMode();
+          const onSync = (ev) => {
+            const detail = ev?.detail;
+            if (detail && detail.ok) {
+              setState({
+                mode: detail.mode || "auto",
+                smartEnabled: Boolean(detail.smartEnabled),
+                lastDecision: detail.lastDecision || null,
+              });
+            } else {
+              fetchMode();
+            }
+          };
+          const onFocus = () => fetchMode();
+          const timer = window.setInterval(() => {
+            if (typeof document === "undefined" || document.visibilityState === "visible") {
+              fetchMode();
+            }
+          }, 15000);
+          window.addEventListener(EFFORT_SYNC_EVENT, onSync);
+          window.addEventListener("focus", onFocus);
+          return () => {
+            window.clearInterval(timer);
+            window.removeEventListener(EFFORT_SYNC_EVENT, onSync);
+            window.removeEventListener("focus", onFocus);
+          };
+        }, [fetchMode]);
+
+        const toggleSmart = useCallback(async () => {
+          if (busy) return;
+          const nextEnabled = !state.smartEnabled;
+          const prev = state;
+          setBusy(true);
+          setState({
+            ...prev,
+            mode: nextEnabled ? "smart" : "auto",
+            smartEnabled: nextEnabled,
+          });
+          try {
+            const res = await fetch(EFFORT_API_PATH, {
+              method: "POST",
+              credentials: "same-origin",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ enabled: nextEnabled }),
+            });
+            const json = await res.json().catch(() => null);
+            if (res.ok && json && json.ok) {
+              const updated = {
+                ok: true,
+                mode: json.mode || (nextEnabled ? "smart" : "auto"),
+                smartEnabled: Boolean(json.smartEnabled),
+                lastDecision: json.lastDecision || null,
+              };
+              setState({
+                mode: updated.mode,
+                smartEnabled: updated.smartEnabled,
+                lastDecision: updated.lastDecision,
+              });
+              window.dispatchEvent(new CustomEvent(EFFORT_SYNC_EVENT, { detail: updated }));
+            } else {
+              setState(prev);
+            }
+          } catch {
+            setState(prev);
+          } finally {
+            setBusy(false);
+          }
+        }, [busy, state]);
+
+        return h(
+          "button",
+          {
+            type: "button",
+            className: `dge-pill-btn${state.smartEnabled ? " is-web-active" : ""}`,
+            title: formatSmartEffortTitle(state),
+            "aria-pressed": state.smartEnabled ? "true" : "false",
+            onClick: toggleSmart,
+          },
+          renderBoltIcon(h, 13),
+          h("span", null, "智能思考"),
+        );
+      }
+
+      return { SmartEffortComposerPill, WebGeminiComposerPill, WebGeminiModelOption };
     }
 
     function apply(ctx) {
@@ -984,6 +1141,22 @@ window.__ModuleLoader__.load({
         }
 
         if (comps && ctx?.slots && typeof ctx.slots.inject === "function" && typeof ctx.slots.register === "function") {
+          try {
+            const offSmart = ctx.slots.inject("conversation.input.right", () =>
+              ctx.slots.register(
+                {
+                  name: "conversation.input.right",
+                  id: "dge-smart-effort-pill",
+                  order: 38,
+                },
+                comps.SmartEffortComposerPill,
+              ),
+            );
+            if (typeof offSmart === "function") disposers.push(offSmart);
+          } catch (err) {
+            console.warn("[dsh-go-effort] failed to mount dge-smart-effort-pill slot:", err);
+          }
+
           try {
             const offRight = ctx.slots.inject("conversation.input.right", () =>
               ctx.slots.register(

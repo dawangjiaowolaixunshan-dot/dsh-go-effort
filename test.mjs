@@ -586,7 +586,8 @@ test("client.js registers dual composer slots cleanly in module loader sandbox",
     }
   });
   const names = registeredSlots.map((s) => s.name);
-  assert.deepEqual(names, ["conversation.input.right", "conversation.input.model.options"]);
+  assert.deepEqual(names, ["conversation.input.right", "conversation.input.right", "conversation.input.model.options"]);
+  assert.deepEqual(registeredSlots.map((s) => s.id), ["dge-smart-effort-pill", "dge-web-gemini-pill", "dge-web-gemini-option"]);
 
   // Render component functions in sandbox to verify v0.7.0 preset/continue/handover nodes construct cleanly
   const createEl = (type, props, ...children) => ({ type, props: props || {}, children });

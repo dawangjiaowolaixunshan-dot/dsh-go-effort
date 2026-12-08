@@ -325,13 +325,18 @@ export function createEffortDirectAdapter(llm, rawListModels, cfg, runtimeState 
         quotaSummary,
         cacheTracker: runtimeState.cacheTracker
       });
-      runtimeState.lastRouteDecision = decision;
+      runtimeState.lastRouteDecision = {
+        ...decision,
+        targetModel: decoded.sourceModel,
+        updatedAt: Date.now()
+      };
       const effectiveEffort = decision.effort;
       const forwarded = {
         ...options,
         provider: decoded.sourceProvider,
         model: decoded.sourceModel,
-        reasoningEffort: effectiveEffort
+        reasoningEffort: effectiveEffort,
+        __dgeSmartRouted: true
       };
       const now = Date.now();
       const prev = runtimeState.cacheTracker;

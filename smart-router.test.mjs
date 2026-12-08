@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import test from "node:test";
 import {
   evaluateQuotaPace,
   extractTurnSignals,
   resolveSmartTurnDecision
 } from "./src/effort/smart-router.js";
+import {
+  handleEffortModeHttpRequest,
+  installSmartEffortLlmStreamHook
+} from "./index.js";
 
 test("smart-router: escalates to high when previous tool failed or heavy architecture prompt appears", () => {
   const res1 = resolveSmartTurnDecision({
@@ -98,4 +103,103 @@ test("smart-router: detects paceFast and recommends free Web Gemini offload for 
   assert.equal(decision.recommendWebGemini, true);
   assert.equal(decision.effort, "medium");
   assert.equal(extractTurnSignals([{ role: "user", content: "hello" }]).lastUserText, "hello");
+});
+
+function createMockReq(method, bodyObj) {
+  const req = new EventEmitter();
+  req.method = method;
+  queueMicrotask(() => {
+    if (bodyObj !== undefined) {
+      req.emit("data", Buffer.from(JSON.stringify(bodyObj), "utf8"));
+    }
+    req.emit("end");
+  });
+  return req;
+}
+
+function createMockRes() {
+  let status = 200;
+  let body = "";
+  return {
+    writeHead(code) { status = code; },
+    end(chunk) { body += String(chunk || ""); },
+    get status() { return status; },
+    json() { return JSON.parse(body); }
+  };
+}
+
+test("effort-mode HTTP handler toggles smart mode and reports lastDecision", async () => {
+  const runtimeState = { effortOverride: "auto", lastRouteDecision: null };
+
+  const resGet1 = createMockRes();
+  await handleEffortModeHttpRequest(createMockReq("GET"), resGet1, runtimeState);
+  assert.equal(resGet1.status, 200);
+  assert.equal(resGet1.json().smartEnabled, false);
+  assert.equal(resGet1.json().mode, "auto");
+
+  const resPostOn = createMockRes();
+  await handleEffortModeHttpRequest(createMockReq("POST", { enabled: true }), resPostOn, runtimeState);
+  assert.equal(resPostOn.status, 200);
+  assert.equal(resPostOn.json().smartEnabled, true);
+  assert.equal(runtimeState.effortOverride, "smart");
+
+  const resPostBad = createMockRes();
+  await handleEffortModeHttpRequest(createMockReq("POST", { mode: "invalid_tier" }), resPostBad, runtimeState);
+  assert.equal(resPostBad.status, 400);
+  assert.equal(runtimeState.effortOverride, "smart");
+
+  const resPostOff = createMockRes();
+  await handleEffortModeHttpRequest(createMockReq("POST", { enabled: false }), resPostOff, runtimeState);
+  assert.equal(resPostOff.status, 200);
+  assert.equal(resPostOff.json().smartEnabled, false);
+  assert.equal(runtimeState.effortOverride, "auto");
+});
+
+test("installSmartEffortLlmStreamHook routes native antigravity turns and skips orchestrator/auto", () => {
+  let registered = null;
+  const ctx = {
+    on(event, fn) {
+      if (event === "llm/stream") registered = fn;
+      return () => { registered = null; };
+    }
+  };
+  const cfg = { providerId: "effort-direct", agyPoolPath: "/nonexistent/pool.json" };
+  const runtimeState = { effortOverride: "smart", cacheTracker: null, lastRouteDecision: null };
+  const off = installSmartEffortLlmStreamHook(ctx, cfg, runtimeState);
+  assert.equal(typeof registered, "function");
+
+  // 1. Native antigravity heavy prompt escalates to high
+  const opts1 = {
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    reasoningEffort: "medium",
+    messages: [{ role: "user", content: "排查并发竞态和状态机重构方案" }]
+  };
+  registered(opts1, () => "ok");
+  assert.equal(opts1.reasoningEffort, "high");
+  assert.equal(runtimeState.lastRouteDecision.effort, "high");
+
+  // 2. Orchestrator model is left untouched
+  const optsOrch = {
+    provider: "antigravity",
+    model: "gemini-pro-orchestrator-neon",
+    reasoningEffort: "medium",
+    messages: [{ role: "user", content: "排查并发竞态" }]
+  };
+  registered(optsOrch, () => "ok");
+  assert.equal(optsOrch.reasoningEffort, "medium");
+
+  // 3. When switched back to auto, native turn is untouched
+  runtimeState.effortOverride = "auto";
+  const optsAuto = {
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    reasoningEffort: "medium",
+    messages: [{ role: "user", content: "排查并发竞态" }]
+  };
+  registered(optsAuto, () => "ok");
+  assert.equal(optsAuto.reasoningEffort, "medium");
+
+  off();
+  assert.equal(registered, null);
 });
