@@ -1047,11 +1047,12 @@ export async function* runGeminiDesktop({
           : "🚀 已在桌面端 Gemini.app 后台提交，等待回答…\n"
       };
 
-      // 6. 轮询
+      // 6. 轮询（生成过程中同步输出增量正文快照，支持上层真流式渲染）
       let lastProgressAt = now();
       let stableBody = "";
       let stableRounds = 0;
       let sawStop = false;
+      let lastStreamedLen = 0;
       for (;;) {
         await sleep(pollIntervalMs, signal);
         st = await readState();
@@ -1059,6 +1060,13 @@ export async function* runGeminiDesktop({
         if (gen) sawStop = true;
         const heads = listChatHeadings(st.els);
         const turnMounted = heads.length > baselineHeadings || Boolean(batchMarker && heads.some((h) => elLabel(h).includes(batchMarker)));
+        if (gen && isLastBatch && turnMounted) {
+          const liveBody = extractLatestAssistantReply(st);
+          if (liveBody && liveBody.length > lastStreamedLen + 40) {
+            lastStreamedLen = liveBody.length;
+            yield { kind: "partial", text: liveBody };
+          }
+        }
         if (!gen && turnMounted) {
           const body = extractLatestAssistantReply(st);
           if (body) {
@@ -1106,7 +1114,8 @@ export async function* runGeminiDesktop({
         }
         if (t - lastProgressAt >= progressEveryMs) {
           lastProgressAt = t;
-          yield { kind: "progress", text: `⏳ 桌面端 ${actualLabel} 仍在${gen ? "生成" : "等待"}中（已用时 ${Math.round((t - startedAt) / 1000)} 秒）…\n` };
+          const liveNote = lastStreamedLen > 0 ? ` · 已生成约 ${lastStreamedLen} 字` : "";
+          yield { kind: "progress", text: `⏳ 桌面端 ${actualLabel} 仍在${gen ? "生成" : "等待"}中（已用时 ${Math.round((t - startedAt) / 1000)} 秒${liveNote}）…\n` };
         }
       }
     }

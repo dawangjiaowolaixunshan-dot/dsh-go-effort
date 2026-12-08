@@ -12,7 +12,8 @@ import {
   resolveLatestIndexPath,
   isValidGeminiAppUrl,
   executeWebGeminiDirect,
-  normalizeWebGeminiTransport
+  normalizeWebGeminiTransport,
+  diagnoseWebGeminiEnvironment
 } from "./web-gemini-runner.js";
 import {
   normalizeWebGeminiModel,
@@ -21,7 +22,7 @@ import {
   getWebGeminiThinkingInfo
 } from "./outsource.js";
 
-const CLI_VERSION = "0.7.0";
+const CLI_VERSION = "0.8.0";
 
 function printHelp() {
   const text = `web-gemini-cli v${CLI_VERSION} — Gemini 网页免费池后台命令行托管工具（0 消耗 AGY 额度）
@@ -32,6 +33,7 @@ function printHelp() {
 常用选项:
   -h, --help                 显示本中文帮助与示例
   -v, --version              显示版本号 (${CLI_VERSION})
+  --doctor                   一键体检官方桌面端 Gemini.app、专属浏览器 BrowserOS neo 与排队锁健康状态
   --latest                   读取 --cwd 下的 双子星外包成果/LATEST.json 最新索引摘要（不连浏览器）
   --role <角色>              工作流角色：none | research | plan | review（默认 none）
   --model <模型>             网页模型：carbon | neon | hydrogen | auto（默认 plan/review=carbon，其余=neon）
@@ -74,6 +76,7 @@ function parseCliArgs(argv) {
   const opts = {
     help: false,
     version: false,
+    doctor: false,
     latest: false,
     role: "none",
     model: "",
@@ -106,6 +109,8 @@ function parseCliArgs(argv) {
       opts.help = true;
     } else if (arg === "-v" || arg === "--version") {
       opts.version = true;
+    } else if (arg === "--doctor") {
+      opts.doctor = true;
     } else if (arg === "--latest") {
       opts.latest = true;
     } else if (arg === "--role") {
@@ -279,6 +284,25 @@ async function main() {
   }
   if (opts.version) {
     process.stdout.write(`${CLI_VERSION}\n`);
+    return;
+  }
+
+  if (opts.doctor) {
+    const report = await diagnoseWebGeminiEnvironment({ cwd: opts.cwd });
+    if (opts.json) {
+      process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    } else {
+      const q = report.queue || {};
+      const lines = [
+        `Gemini 免费池双通道健康体检（v${CLI_VERSION}）`,
+        `- 官方桌面端 Gemini.app: ${report.desktop?.available ? `就绪 (${report.desktop.title || report.desktop.reason})` : `不可用 (${report.desktop?.reason || "未运行"})`}`,
+        `- 专属浏览器 BrowserOS neo: ${report.web?.available ? `在线 (${report.web.mcpUrl} · ${report.web.latencyMs}ms · Gemini 标签 ${report.web.geminiTabCount} 个)` : `离线 (${report.web?.reason || "未连接"})`}`,
+        `- 同账号排队锁: ${q.busy ? `占用中 (${q.activeLabel || ""})` : (q.cooldownRemainMs > 0 ? `冷却中 (${Math.ceil(q.cooldownRemainMs / 1000)}s)` : "空闲就绪")}`,
+        ...(report.recommendations || []).map((r) => `- 建议: ${r}`)
+      ];
+      process.stdout.write(`${lines.join("\n")}\n`);
+    }
+    if (!report.ok) process.exit(1);
     return;
   }
 
@@ -468,6 +492,8 @@ async function main() {
       status: "done",
       role: finalEvent.role || role,
       verdict: finalEvent.verdict || "UNKNOWN",
+      qualityStatus: finalEvent.qualityReport?.status || "PASS",
+      ...(finalEvent.extractMethod ? { extractMethod: finalEvent.extractMethod } : {}),
       actualLabel: finalEvent.actualLabel || "",
       channel: finalEvent.channel || "web",
       ...(finalEvent.fallbackReason ? { fallbackReason: finalEvent.fallbackReason } : {}),

@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
@@ -15,7 +16,10 @@ import {
   executeWebGeminiDirect,
   normalizeWebGeminiTransport,
   describeWebGeminiChannel,
-  fetchWebGeminiPage
+  fetchWebGeminiPage,
+  computeFinalStreamTail,
+  getDefaultWebGeminiQueueStatus,
+  diagnoseWebGeminiEnvironment
 } from "./web-gemini-runner.js";
 
 export {
@@ -185,6 +189,22 @@ export function probeTcpPort(host, port, timeoutMs = 800) {
   });
 }
 
+export function probeDesktopProcess(timeoutMs = 1500) {
+  if (process.platform !== "darwin") {
+    return Promise.resolve({ available: false, reason: "非 macOS 平台", checkedAt: Date.now() });
+  }
+  return new Promise((resolve) => {
+    execFile("pgrep", ["-f", "Gemini\\.app"], { timeout: timeoutMs }, (err, stdout) => {
+      const running = !err && Boolean(String(stdout || "").trim());
+      resolve({
+        available: running,
+        reason: running ? "Gemini.app 正在运行" : "Gemini.app 未启动",
+        checkedAt: Date.now()
+      });
+    });
+  });
+}
+
 export function createOutsourceStore(options = {}) {
   const sessions = new Map();
   const nowFn = typeof options.now === "function" ? options.now : () => Date.now();
@@ -192,8 +212,12 @@ export function createOutsourceStore(options = {}) {
   const probeFn = typeof options.probeFn === "function"
     ? options.probeFn
     : (host, port) => probeTcpPort(host, port, 800);
+  const desktopProbeFn = typeof options.desktopProbeFn === "function"
+    ? options.desktopProbeFn
+    : () => probeDesktopProcess(1500);
 
   let cachedProbe = null;
+  let cachedDesktopProbe = null;
   const lastPendingPages = new Map();
   const lastArtifacts = new Map();
   const sessionCwds = new Map();
@@ -437,6 +461,28 @@ export function createOutsourceStore(options = {}) {
     return { ...cachedProbe };
   }
 
+  async function probeDesktop(force = false) {
+    const now = nowFn();
+    if (!force && cachedDesktopProbe && now - cachedDesktopProbe.checkedAt < PROBE_CACHE_TTL_MS * 3) {
+      return { ...cachedDesktopProbe };
+    }
+    try {
+      const res = await desktopProbeFn();
+      cachedDesktopProbe = {
+        available: Boolean(res?.available),
+        reason: String(res?.reason || ""),
+        checkedAt: res?.checkedAt || now
+      };
+    } catch (err) {
+      cachedDesktopProbe = {
+        available: false,
+        reason: err instanceof Error ? err.message : String(err),
+        checkedAt: now
+      };
+    }
+    return { ...cachedDesktopProbe };
+  }
+
   return {
     mcpConfigPath,
     getRaw,
@@ -444,6 +490,7 @@ export function createOutsourceStore(options = {}) {
     update,
     consumeForTurn,
     probeBrowser,
+    probeDesktop,
     rememberPendingPage,
     getLastPendingPage,
     setSessionCwd,
@@ -837,6 +884,8 @@ export async function* streamDirectWebGeminiTurn(ticket, llmOptions, deps = {}) 
   let blockIdx = 0;
   let reasoningAcc = "";
   let reasoningOpen = false;
+  let textBlockOpen = false;
+  let streamedBodyAcc = "";
 
   const openReasoning = () => {
     reasoningOpen = true;
@@ -853,9 +902,16 @@ export async function* streamDirectWebGeminiTurn(ticket, llmOptions, deps = {}) 
     blockIdx += 1;
     return chunk;
   };
+  const ensureTextBlockOpen = () => {
+    if (textBlockOpen) return null;
+    textBlockOpen = true;
+    return { type: "block-start", index: blockIdx, blockType: "text" };
+  };
 
   let finalOutput = "";
+  let finalFooterBlock = "";
   let completedOk = false;
+  let finalDoneBody = "";
 
   try {
     yield openReasoning();
@@ -880,10 +936,22 @@ export async function* streamDirectWebGeminiTurn(ticket, llmOptions, deps = {}) 
         throw signal.reason ?? new Error("aborted");
       }
       if (ev.kind === "progress" && ev.text) {
-        reasoningAcc += ev.text;
-        yield { type: "reasoning-delta", index: blockIdx, text: ev.text };
+        if (!textBlockOpen) {
+          reasoningAcc += ev.text;
+          yield { type: "reasoning-delta", index: blockIdx, text: ev.text };
+        }
+      } else if (ev.kind === "delta" && ev.text) {
+        const endR = closeReasoning();
+        if (endR) yield endR;
+        const startT = ensureTextBlockOpen();
+        if (startT) yield startT;
+        streamedBodyAcc += ev.text;
+        for (const part of splitTextForStreaming(ev.text, 160)) {
+          yield { type: "text-delta", index: blockIdx, text: part };
+        }
       } else if (ev.kind === "done") {
         completedOk = true;
+        finalDoneBody = String(ev.body || "");
         const roleId = normalizeWebGeminiRole(ev.role || ticket.consumed?.role) || "none";
         const verdict = ev.verdict || "UNKNOWN";
         const isRefusal = Boolean(ev.isRefusal) || isGenericWebGeminiRefusal(ev.body);
@@ -899,9 +967,11 @@ export async function* streamDirectWebGeminiTurn(ticket, llmOptions, deps = {}) 
             cwd: ticket.cwd || ""
           });
         }
+        const channelLabel = ev.channel === "desktop" ? "官方桌面端 Gemini.app" : "Gemini 网页免费池";
         const footerParts = [
-          `🌐 由 **Gemini 网页免费池（${ev.actualLabel}）** 完成`,
+          `${ev.channel === "desktop" ? "🖥️" : "🌐"} 由 **${channelLabel}（${ev.actualLabel}）** 完成`,
           ...(verdict && verdict !== "UNKNOWN" ? [`判定：**${verdict}**`] : []),
+          ...(ev.extractMethod === "native-copy" ? ["官方原版 Markdown"] : []),
           `耗时 ${ev.elapsedSec} 秒`,
           `反重力额度消耗：**0**`
         ];
@@ -909,6 +979,9 @@ export async function* streamDirectWebGeminiTurn(ticket, llmOptions, deps = {}) 
           footerParts.push(`随附脱敏文件 ${ev.packStats.includedCount} 个`);
         }
         const extraLines = [];
+        if (ev.qualityReport && (ev.qualityReport.status === "INCOMPLETE" || ev.qualityReport.status === "WARN")) {
+          extraLines.push(`> ⚠️ **质量门禁提醒（${ev.qualityReport.status}）**：${(ev.qualityReport.warnings || []).join("；")}`);
+        }
         if (isRefusal) {
           extraLines.push(
             `> ⚠️ **温馨提示**：这是谷歌网页版 Gemini 常见的短时服务端波动或静默风控罐头语（并非你的问题不能做）。建议稍等几分钟重试，或打开下方网页记录点「重新生成」；本次**未消耗反重力额度**，也**未覆盖**之前存好的最新方案。`
@@ -924,13 +997,8 @@ export async function* streamDirectWebGeminiTurn(ticket, llmOptions, deps = {}) 
         if (ev.url) {
           extraLines.push(`> 网页记录：${ev.url}`);
         }
-        finalOutput = [
-          ev.body,
-          "",
-          "---",
-          `> ${footerParts.join(" · ")}`,
-          ...extraLines
-        ].join("\n");
+        finalFooterBlock = ["", "---", `> ${footerParts.join(" · ")}`, ...extraLines].join("\n");
+        finalOutput = [ev.body, finalFooterBlock].join("\n");
       } else if (ev.kind === "blocked") {
         if (ev.pageId && deps.store?.rememberPendingPage) {
           deps.store.rememberPendingPage(ticket.sessionId, {
@@ -959,15 +1027,33 @@ export async function* streamDirectWebGeminiTurn(ticket, llmOptions, deps = {}) 
       finalOutput = "⚠️ Gemini 网页免费池未返回有效正文，请检查 BrowserOS neo 后重试（本次未消耗反重力额度）。";
     }
 
-    yield { type: "block-start", index: blockIdx, blockType: "text" };
-    for (const part of splitTextForStreaming(finalOutput, 240)) {
-      yield { type: "text-delta", index: blockIdx, text: part };
+    if (textBlockOpen) {
+      const remaining = completedOk
+        ? `${computeFinalStreamTail(streamedBodyAcc, finalDoneBody)}\n${finalFooterBlock}`
+        : `\n\n${finalOutput}`;
+      if (remaining) {
+        for (const part of splitTextForStreaming(remaining, 240)) {
+          yield { type: "text-delta", index: blockIdx, text: part };
+        }
+      }
+      const fullStreamedText = `${streamedBodyAcc}${remaining}`;
+      yield {
+        type: "block-end",
+        index: blockIdx,
+        block: { type: "text", text: fullStreamedText }
+      };
+      finalOutput = fullStreamedText;
+    } else {
+      yield { type: "block-start", index: blockIdx, blockType: "text" };
+      for (const part of splitTextForStreaming(finalOutput, 240)) {
+        yield { type: "text-delta", index: blockIdx, text: part };
+      }
+      yield {
+        type: "block-end",
+        index: blockIdx,
+        block: { type: "text", text: finalOutput }
+      };
     }
-    yield {
-      type: "block-end",
-      index: blockIdx,
-      block: { type: "text", text: finalOutput }
-    };
 
     yield {
       type: "usage",
@@ -1106,10 +1192,10 @@ function buildLatestSummaryForApi(cwd) {
   };
 }
 
-function buildApiPayload(sessionId, state, browser, latestSummary = null) {
+function buildApiPayload(sessionId, state, browser, latestSummary = null, extra = {}) {
   return {
     ok: true,
-    version: "0.7.0",
+    version: "0.8.0",
     directMode: true,
     sessionId: sessionId || "",
     state: {
@@ -1132,6 +1218,9 @@ function buildApiPayload(sessionId, state, browser, latestSummary = null) {
     models: WEB_GEMINI_MODELS,
     thinkingLevels: WEB_GEMINI_THINKING_LEVELS,
     browser,
+    desktop: extra.desktop || { available: false, reason: "" },
+    queue: extra.queue || getDefaultWebGeminiQueueStatus(),
+    pendingPage: extra.pendingPage || null,
     latest: latestSummary
   };
 }
@@ -1162,9 +1251,13 @@ export async function handleOutsourceHttpRequest(req, res, store, writeLog = () 
       const resolvedCwd = resolveCwd(sessionId, explicitCwd);
       if (explicitCwd && sessionId) store.setSessionCwd?.(sessionId, explicitCwd);
       const state = store.getEffective(sessionId);
-      const browser = await store.probeBrowser(refresh);
+      const [browser, desktop] = await Promise.all([
+        store.probeBrowser(refresh),
+        typeof store.probeDesktop === "function" ? store.probeDesktop(refresh) : Promise.resolve({ available: false, reason: "" })
+      ]);
       const latestSummary = buildLatestSummaryForApi(resolvedCwd);
-      return sendJson(res, 200, buildApiPayload(sessionId, state, browser, latestSummary));
+      const pendingPage = store.getLastPendingPage?.(sessionId) ?? null;
+      return sendJson(res, 200, buildApiPayload(sessionId, state, browser, latestSummary, { desktop, pendingPage }));
     }
 
     if (method === "POST") {
@@ -1183,11 +1276,16 @@ export async function handleOutsourceHttpRequest(req, res, store, writeLog = () 
       if (body?.attachProject !== undefined) patch.attachProject = body.attachProject;
       if (body?.continueChat !== undefined) patch.continueChat = body.continueChat;
       if (body?.lastChatUrl !== undefined) patch.lastChatUrl = body.lastChatUrl;
+      if (body?.transport !== undefined) patch.transport = body.transport;
 
       const updated = store.update(sessionId, patch);
-      const browser = await store.probeBrowser(Boolean(body?.refresh));
+      const [browser, desktop] = await Promise.all([
+        store.probeBrowser(Boolean(body?.refresh)),
+        typeof store.probeDesktop === "function" ? store.probeDesktop(Boolean(body?.refresh)) : Promise.resolve({ available: false, reason: "" })
+      ]);
       const resolvedCwd = resolveCwd(sessionId, explicitCwd);
       const latestSummary = buildLatestSummaryForApi(resolvedCwd);
+      const pendingPage = store.getLastPendingPage?.(sessionId) ?? null;
       writeLog("outsource state updated via HTTP", {
         sessionId: sessionId || OUTSOURCE_PENDING_SESSION,
         enabled: updated.enabled,
@@ -1198,9 +1296,10 @@ export async function handleOutsourceHttpRequest(req, res, store, writeLog = () 
         attachProject: updated.attachProject,
         onceOnly: updated.onceOnly,
         keepHistory: updated.keepHistory,
-        continueChat: updated.continueChat
+        continueChat: updated.continueChat,
+        transport: updated.transport
       });
-      return sendJson(res, 200, buildApiPayload(sessionId, updated, browser, latestSummary));
+      return sendJson(res, 200, buildApiPayload(sessionId, updated, browser, latestSummary, { desktop, pendingPage }));
     }
 
     return sendJson(res, 405, { ok: false, error: `Method ${method} not allowed` });
@@ -1282,6 +1381,30 @@ export async function handleWebGeminiCommand(rawInput, sessionId, store, writeLo
 
   if (first === "latest" || first === "最新" || first === "交接") {
     return formatLatestReply(resolvedCwd);
+  }
+
+  if (first === "doctor" || first === "体检" || first === "诊断") {
+    const diagFn = typeof extra.diagnoseFn === "function" ? extra.diagnoseFn : diagnoseWebGeminiEnvironment;
+    const report = await diagFn({
+      cwd: resolvedCwd,
+      mcpConfigPath: store?.mcpConfigPath
+    });
+    const q = report.queue || {};
+    const qText = q.busy
+      ? `🟡 占用中（${q.activeLabel || "运行中"} · 排队 ${q.waitingCount || 0}）`
+      : (q.cooldownRemainMs > 0 ? `🫧 冷却中（剩余 ${Math.ceil(q.cooldownRemainMs / 1000)} 秒）` : "🟢 空闲就绪");
+    const lines = [
+      "### 🩺 Gemini 免费池双通道健康体检",
+      `- 官方桌面端（Gemini.app）：${report.desktop?.available ? `🟢 就绪（${report.desktop.title || report.desktop.reason}）` : `⚪ 不可用（${report.desktop?.reason || "未运行"}）`}`,
+      `- 专属浏览器（BrowserOS neo）：${report.web?.available ? `🟢 在线（${report.web.mcpUrl} · 延迟 ${report.web.latencyMs}ms · 已开 Gemini 标签 ${report.web.geminiTabCount} 个）` : `⚪ 离线（${report.web?.reason || "连接失败"}）`}`,
+      `- 同账号防风控排队锁：${qText}`,
+      ...(report.latest
+        ? [`- 最近成品：${report.latest.actualLabel || "双子星"} · 门禁 **${report.latest.qualityStatus || "PASS"}** · ${report.latest.charCount} 字 · [${path.basename(report.latest.resultFile)}](<file://${report.latest.resultFile}>)`]
+        : []),
+      "",
+      ...((report.recommendations || []).map((r) => `> 💡 ${r}`))
+    ];
+    return { kind: report.ok ? "success" : "error", text: lines.join("\n") };
   }
 
   if (first === "fetch" || first === "pull" || first === "抓回" || first === "补抓") {

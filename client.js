@@ -12,6 +12,26 @@ window.__ModuleLoader__.load({
     const STYLE_ID = "dsh-go-effort-outsource-style";
     const SYNC_EVENT = "dsh-go-effort:outsource-updated";
 
+    const FALLBACK_ROLES = [
+      { id: "none", label: "自由", desc: "原样直聊" },
+      { id: "plan", label: "规划", desc: "架构方案" },
+      { id: "review", label: "复核", desc: "挑刺审稿" },
+      { id: "research", label: "调研", desc: "联网查证" },
+    ];
+
+    const ROLE_PRESET_PATCHES = {
+      none: { enabled: true, role: "none" },
+      plan: { enabled: true, role: "plan", model: "carbon", thinking: "high", webSearch: false, attachProject: true, onceOnly: true },
+      review: { enabled: true, role: "review", model: "carbon", thinking: "high", webSearch: false, attachProject: true, onceOnly: true },
+      research: { enabled: true, role: "research", model: "neon", thinking: "medium", webSearch: true, attachProject: false, onceOnly: true },
+    };
+
+    const TRANSPORT_OPTS = [
+      { id: "auto", label: "自动优先桌面" },
+      { id: "desktop", label: "仅桌面端" },
+      { id: "web", label: "仅网页版" },
+    ];
+
     const FALLBACK_MODELS = [
       { id: "carbon", name: "4 Carbon", shortName: "Carbon", desc: "代码与复杂工作" },
       { id: "neon", name: "4 Neon", shortName: "Neon", desc: "更深入的分析" },
@@ -69,16 +89,78 @@ window.__ModuleLoader__.load({
 .dge-popover {
   position: fixed;
   z-index: 2147483640;
-  width: 300px;
+  width: 332px;
   border-radius: 14px;
   background: var(--dsw-alias-bg-elevated, var(--bg-elevated, #ffffff));
   color: var(--dsw-alias-text-primary, var(--text-primary, #18181b));
   border: 1px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.22));
   box-shadow: 0 14px 36px rgba(0, 0, 0, 0.16), 0 2px 8px rgba(0, 0, 0, 0.08);
-  padding: 10px;
+  padding: 11px;
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
   user-select: none;
   box-sizing: border-box;
+}
+.dge-role-row {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 5px;
+  margin-bottom: 10px;
+}
+.dge-role-btn {
+  border: 1px solid var(--dsw-alias-border-l1, rgba(127, 127, 127, 0.18));
+  border-radius: 8px;
+  padding: 5px 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: center;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.dge-role-btn:hover {
+  background: var(--dsw-alias-bg-hover, rgba(127, 127, 127, 0.08));
+}
+.dge-role-btn.is-selected {
+  background: rgba(16, 185, 129, 0.12);
+  border-color: rgba(16, 185, 129, 0.45);
+  color: #059669;
+  font-weight: 600;
+}
+.dge-trans-row {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 5px;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--dsw-alias-bg-secondary, rgba(127, 127, 127, 0.09));
+  margin-bottom: 10px;
+}
+.dge-conn-chips {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.dge-conn-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.dge-latest-card {
+  margin-top: 8px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  background: var(--dsw-alias-bg-secondary, rgba(127, 127, 127, 0.08));
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--dsw-alias-text-secondary, inherit);
+}
+.dge-latest-title {
+  font-weight: 600;
+  color: var(--dsw-alias-text-primary, inherit);
+  margin-bottom: 2px;
 }
 .dge-seg {
   display: grid;
@@ -402,14 +484,19 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function formatShortPillText(st, models, thinkingLevels) {
+    function formatShortPillText(st, models, thinkingLevels, roles) {
       if (!st?.enabled) return "反重力池";
       const m = (models || FALLBACK_MODELS).find((x) => x.id === st.model) || FALLBACK_MODELS[1];
       const t = (thinkingLevels || FALLBACK_THINKING).find((x) => x.id === st.thinking) || FALLBACK_THINKING[1];
-      const parts = ["网页免费", m.shortName || m.name];
+      const r = (roles || FALLBACK_ROLES).find((x) => x.id === st.role);
+      const head = r && r.id !== "none" ? `免费·${r.label}` : "免费池";
+      const parts = [head, m.shortName || m.name];
       if (m.id !== "auto") parts.push(t.label);
+      if (st.transport === "desktop") parts.push("桌面");
+      else if (st.transport === "web") parts.push("网页");
       if (st.webSearch) parts.push("联网");
       if (st.attachProject) parts.push("带项目");
+      if (st.continueChat) parts.push("续聊");
       return parts.join(" · ");
     }
 
@@ -484,8 +571,8 @@ window.__ModuleLoader__.load({
       }
 
       function computePopoverPosition(anchorEl) {
-        const width = 300;
-        const estHeight = 320;
+        const width = 332;
+        const estHeight = 460;
         const margin = 10;
         const vw = typeof window !== "undefined" ? window.innerWidth : 1200;
         const vh = typeof window !== "undefined" ? window.innerHeight : 800;
@@ -532,10 +619,16 @@ window.__ModuleLoader__.load({
 
         if (!open) return null;
 
-        const st = data?.state || { enabled: false, model: "neon", thinking: "medium", webSearch: false, onceOnly: true, keepHistory: false, attachProject: false };
+        const st = data?.state || { enabled: false, role: "none", model: "neon", thinking: "medium", webSearch: false, onceOnly: true, keepHistory: false, attachProject: false, continueChat: false, transport: "" };
+        const roles = Array.isArray(data?.roles) && data.roles.length ? data.roles : FALLBACK_ROLES;
         const models = Array.isArray(data?.models) && data.models.length ? data.models : FALLBACK_MODELS;
         const thinkingLevels = Array.isArray(data?.thinkingLevels) && data.thinkingLevels.length ? data.thinkingLevels : FALLBACK_THINKING;
-        const connected = Boolean(data?.browser?.connected);
+        const webConnected = Boolean(data?.browser?.connected);
+        const desktopAvailable = Boolean(data?.desktop?.available);
+        const activeTransport = st.transport || "auto";
+        const latestRec = data?.latest?.latest || null;
+        const pendingPage = data?.pendingPage || null;
+        const queueBusy = Boolean(data?.queue?.busy);
 
         const content = h(
           "div",
@@ -543,7 +636,7 @@ window.__ModuleLoader__.load({
             ref: popRef,
             className: "dge-popover",
             role: "dialog",
-            "aria-label": "双池切换：反重力模型池与 Gemini 网页免费池",
+            "aria-label": "双池切换：反重力模型池与 Gemini 免费池",
             style: pos,
             onClick: (e) => e.stopPropagation(),
           },
@@ -567,16 +660,28 @@ window.__ModuleLoader__.load({
               {
                 type: "button",
                 className: `dge-seg-btn is-web${st.enabled ? " is-active" : ""}`,
-                onClick: () => onMutate({ enabled: true, role: "none" }),
+                onClick: () => onMutate({ enabled: true }),
               },
-              "Gemini 网页免费池",
+              "Gemini 免费池",
             ),
           ),
           !st.enabled
             ? h(
-                "div",
-                { className: "dge-agy-note" },
-                "当前使用本地反重力模型（可直接改文件、跑命令）。若刚在网页端聊好方案，新开线程直接说「按刚才网页聊的做」即可自动接上。",
+                React.Fragment,
+                null,
+                h(
+                  "div",
+                  { className: "dge-agy-note" },
+                  "当前使用本地反重力模型（可直接改文件、跑命令）。想省额度做深度规划、审稿或调研时，切到右侧「Gemini 免费池」即可直通。",
+                ),
+                latestRec
+                  ? h(
+                      "div",
+                      { className: "dge-latest-card" },
+                      h("div", { className: "dge-latest-title" }, `最近成果：${latestRec.actualLabel || "双子星"} · ${latestRec.charCount || 0} 字`),
+                      h("div", null, "新开线程直接说「按刚才网页聊的做」即可自动读回接力。"),
+                    )
+                  : null,
               )
             : h(
                 React.Fragment,
@@ -586,22 +691,50 @@ window.__ModuleLoader__.load({
                   { className: "dge-conn-bar" },
                   h(
                     "span",
-                    { className: "dge-conn-left" },
-                    h("span", { className: `dge-dot${connected ? " is-online" : ""}` }),
-                    h("span", null, connected ? "BrowserOS neo 已连接" : "BrowserOS neo 未连接"),
+                    { className: "dge-conn-chips" },
+                    h(
+                      "span",
+                      { className: "dge-conn-chip", title: data?.desktop?.reason || "macOS 官方 Gemini.app" },
+                      h("span", { className: `dge-dot${desktopAvailable ? " is-online" : ""}` }),
+                      h("span", null, desktopAvailable ? "桌面端在线" : "桌面端未开"),
+                    ),
+                    h(
+                      "span",
+                      { className: "dge-conn-chip", title: "BrowserOS neo 专属浏览器" },
+                      h("span", { className: `dge-dot${webConnected ? " is-online" : ""}` }),
+                      h("span", null, webConnected ? "网页版在线" : "网页版离线"),
+                    ),
                   ),
                   h(
                     "button",
                     {
                       type: "button",
                       className: `dge-refresh-btn${loading ? " is-spinning" : ""}`,
-                      title: "重新检测专属浏览器连接",
+                      title: "重新检测双通道在线状态",
                       onClick: () => onRefresh(true),
                     },
                     renderRefreshIcon(h),
                   ),
                 ),
-                h("div", { className: "dge-sec-label" }, "网页模型"),
+                h("div", { className: "dge-sec-label" }, "工作流预设（一键配齐模型与护栏）"),
+                h(
+                  "div",
+                  { className: "dge-role-row" },
+                  roles.map((r) =>
+                    h(
+                      "button",
+                      {
+                        key: r.id,
+                        type: "button",
+                        className: `dge-role-btn${(st.role || "none") === r.id ? " is-selected" : ""}`,
+                        title: r.desc || r.name || r.label,
+                        onClick: () => onMutate(ROLE_PRESET_PATCHES[r.id] || { enabled: true, role: r.id }),
+                      },
+                      r.label,
+                    ),
+                  ),
+                ),
+                h("div", { className: "dge-sec-label" }, "模型与思考强度"),
                 h(
                   "div",
                   { className: "dge-model-grid" },
@@ -621,27 +754,39 @@ window.__ModuleLoader__.load({
                 ),
                 st.model !== "auto"
                   ? h(
-                      React.Fragment,
-                      null,
-                      h("div", { className: "dge-sec-label" }, "思考强度"),
-                      h(
-                        "div",
-                        { className: "dge-think-row" },
-                        thinkingLevels.map((t) =>
-                          h(
-                            "button",
-                            {
-                              key: t.id,
-                              type: "button",
-                              className: `dge-think-btn${st.thinking === t.id ? " is-selected" : ""}`,
-                              onClick: () => onMutate({ enabled: true, thinking: t.id }),
-                            },
-                            t.label,
-                          ),
+                      "div",
+                      { className: "dge-think-row" },
+                      thinkingLevels.map((t) =>
+                        h(
+                          "button",
+                          {
+                            key: t.id,
+                            type: "button",
+                            className: `dge-think-btn${st.thinking === t.id ? " is-selected" : ""}`,
+                            onClick: () => onMutate({ enabled: true, thinking: t.id }),
+                          },
+                          `思考 ${t.label}`,
                         ),
                       ),
                     )
                   : null,
+                h("div", { className: "dge-sec-label" }, "执行通道"),
+                h(
+                  "div",
+                  { className: "dge-trans-row" },
+                  TRANSPORT_OPTS.map((tr) =>
+                    h(
+                      "button",
+                      {
+                        key: tr.id,
+                        type: "button",
+                        className: `dge-think-btn${activeTransport === tr.id ? " is-selected" : ""}`,
+                        onClick: () => onMutate({ enabled: true, transport: tr.id }),
+                      },
+                      tr.label,
+                    ),
+                  ),
+                ),
                 h(
                   "div",
                   { className: "dge-footer" },
@@ -653,7 +798,7 @@ window.__ModuleLoader__.load({
                       checked: Boolean(st.onceOnly),
                       onChange: (e) => onMutate({ onceOnly: e.target.checked }),
                     }),
-                    h("span", null, "仅本次生效"),
+                    h("span", null, "仅本次"),
                   ),
                   h(
                     "label",
@@ -667,13 +812,13 @@ window.__ModuleLoader__.load({
                   ),
                   h(
                     "label",
-                    { className: "dge-check", title: "勾选后自动脱敏打包当前项目源码上传；说“审核本项目”也会自动附带" },
+                    { className: "dge-check", title: "勾选后自动脱敏打包当前项目源码（含 L0 骨架）上传" },
                     h("input", {
                       type: "checkbox",
                       checked: Boolean(st.attachProject),
                       onChange: (e) => onMutate({ attachProject: e.target.checked }),
                     }),
-                    h("span", null, "附带本项目"),
+                    h("span", null, "附带项目"),
                   ),
                   h(
                     "label",
@@ -683,13 +828,29 @@ window.__ModuleLoader__.load({
                       checked: Boolean(st.keepHistory),
                       onChange: (e) => onMutate({ keepHistory: e.target.checked }),
                     }),
-                    h("span", null, "保留网页记录"),
+                    h("span", null, "保留记录"),
+                  ),
+                  h(
+                    "label",
+                    { className: "dge-check", title: "在网页版原对话链接上继续追问（会自动保留记录）" },
+                    h("input", {
+                      type: "checkbox",
+                      checked: Boolean(st.continueChat),
+                      onChange: (e) => onMutate({ continueChat: e.target.checked, ...(e.target.checked ? { keepHistory: true } : {}) }),
+                    }),
+                    h("span", null, "续聊原网页"),
                   ),
                 ),
+                queueBusy
+                  ? h("div", { className: "dge-latest-card" }, `🚦 队列运行中：${data?.queue?.activeLabel || "前序任务"}（新发送将自动排队防风控）`)
+                  : null,
+                pendingPage?.pageId
+                  ? h("div", { className: "dge-latest-card" }, `📌 存在未拉回的后台标签页（pageId=${pendingPage.pageId}），发 /web fetch ${pendingPage.pageId} 可一键补抓`)
+                  : null,
                 h(
                   "div",
                   { className: "dge-web-tip" },
-                  "直聊什么都能问，回答会自动存成 .md 文件；想本地动手时，新开线程直接说「按刚才网页聊的做」即可。",
+                  "支持边写边看真流式输出，写完自动归档 .md 并做质量门禁；发 /web doctor 可随时一键体检双通道。",
                 ),
               ),
         );
@@ -706,9 +867,9 @@ window.__ModuleLoader__.load({
         const [open, setOpen] = useState(false);
         const btnRef = useRef(null);
 
-        const st = data?.state || { enabled: false, model: "neon", thinking: "medium", webSearch: false, onceOnly: true, keepHistory: false, attachProject: false };
-        const connected = Boolean(data?.browser?.connected);
-        const label = formatShortPillText(st, data?.models, data?.thinkingLevels);
+        const st = data?.state || { enabled: false, role: "none", model: "neon", thinking: "medium", webSearch: false, onceOnly: true, keepHistory: false, attachProject: false, continueChat: false, transport: "" };
+        const connected = Boolean(data?.browser?.connected) || Boolean(data?.desktop?.available);
+        const label = formatShortPillText(st, data?.models, data?.thinkingLevels, data?.roles);
 
         return h(
           React.Fragment,
@@ -750,9 +911,9 @@ window.__ModuleLoader__.load({
         const [open, setOpen] = useState(false);
         const rowRef = useRef(null);
 
-        const st = data?.state || { enabled: false, model: "neon", thinking: "medium", webSearch: false, onceOnly: true, keepHistory: false, attachProject: false };
-        const connected = Boolean(data?.browser?.connected);
-        const label = formatShortPillText(st, data?.models, data?.thinkingLevels);
+        const st = data?.state || { enabled: false, role: "none", model: "neon", thinking: "medium", webSearch: false, onceOnly: true, keepHistory: false, attachProject: false, continueChat: false, transport: "" };
+        const connected = Boolean(data?.browser?.connected) || Boolean(data?.desktop?.available);
+        const label = formatShortPillText(st, data?.models, data?.thinkingLevels, data?.roles);
 
         return h(
           React.Fragment,

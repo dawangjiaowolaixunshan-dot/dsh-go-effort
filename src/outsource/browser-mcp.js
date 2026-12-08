@@ -237,6 +237,176 @@ export class BrowserOsMcpClient {
   }
 }
 
+export function doesPickerLineMatchTarget(pickerLine, targetModel = "", targetThinking = "") {
+  const raw = String(pickerLine || "").trim();
+  const modelKey = String(targetModel || "").trim().toLowerCase();
+  if (!modelKey) return true;
+  if (!raw) return false;
+  const extracted = parseActualModelLabel(raw, "", "");
+  const hay = `${extracted} ${raw}`.toLowerCase();
+  if (modelKey === "auto") {
+    return /自动|\bauto\b/i.test(hay);
+  }
+  const modelTokenMap = {
+    carbon: /carbon/i,
+    neon: /neon/i,
+    hydrogen: /hydrogen/i
+  };
+  const modelRe = modelTokenMap[modelKey];
+  if (modelRe && !modelRe.test(hay)) return false;
+
+  const thinkKey = String(targetThinking || "").trim().toLowerCase();
+  if (!thinkKey) return true;
+  if (thinkKey === "high") return /(高|\bhigh\b|超级详尽)/i.test(extracted || raw);
+  if (thinkKey === "medium") return /(中|\bmedium\b|深度适中)/i.test(extracted || raw);
+  if (thinkKey === "low") {
+    const label = extracted || raw;
+    if (/(高|中|\bhigh\b|\bmedium\b)/i.test(label)) return false;
+    return true;
+  }
+  return true;
+}
+
+/**
+ * Compute a safe, stable Markdown delta that can be streamed live to the UI
+ * without splitting open code fences, unfinished tables, or mid-sentence markup.
+ */
+export function computeSafeStreamDelta(prevEmitted, fullSnapshot) {
+  const prev = String(prevEmitted || "");
+  const full = String(fullSnapshot || "").replace(/\r\n/g, "\n");
+  if (!full || full.length <= prev.length) {
+    return { delta: "", emitted: prev };
+  }
+
+  // Scan line-by-line to find the safe cut boundary outside unclosed fences / trailing tables
+  const lines = full.split("\n");
+  let inFence = false;
+  let fenceLen = 0;
+  let fenceStartOffset = -1;
+  let offset = 0;
+  let lastSafeBlockEnd = 0;
+  let lastLineEnd = 0;
+  let inTable = false;
+  let tableStartOffset = -1;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const lineStart = offset;
+    const lineEnd = offset + line.length + (i < lines.length - 1 ? 1 : 0);
+    const trimmed = line.trim();
+
+    const fenceMatch = trimmed.match(/^(`{3,})/);
+    if (fenceMatch) {
+      if (!inFence) {
+        inFence = true;
+        fenceLen = fenceMatch[1].length;
+        fenceStartOffset = lineStart;
+        inTable = false;
+      } else if (fenceMatch[1].length >= fenceLen && trimmed === "`".repeat(fenceMatch[1].length)) {
+        inFence = false;
+        fenceLen = 0;
+        fenceStartOffset = -1;
+        lastSafeBlockEnd = lineEnd;
+      }
+    } else if (!inFence) {
+      const isTableRow = /^\|.*\|$/.test(trimmed) || /^\|?[\s:]*-{3,}[\s:]*\|/.test(trimmed);
+      if (isTableRow) {
+        if (!inTable) {
+          inTable = true;
+          tableStartOffset = lineStart;
+        }
+      } else {
+        if (inTable && trimmed === "") {
+          inTable = false;
+          tableStartOffset = -1;
+          lastSafeBlockEnd = lineEnd;
+        } else if (inTable) {
+          inTable = false;
+          tableStartOffset = -1;
+        }
+        if (trimmed === "" && i > 0) {
+          lastSafeBlockEnd = lineEnd;
+        }
+      }
+    }
+    if (i < lines.length - 1) {
+      lastLineEnd = lineEnd;
+    }
+    offset = lineEnd;
+  }
+
+  let cutAt = lastSafeBlockEnd;
+  if (inFence && fenceStartOffset >= 0) {
+    cutAt = Math.min(cutAt, fenceStartOffset);
+  } else if (inTable && tableStartOffset >= 0) {
+    cutAt = Math.min(cutAt, tableStartOffset);
+  } else if (cutAt <= prev.length && lastLineEnd > prev.length && full.length - lastLineEnd >= 24) {
+    // Allow line-level streaming inside a long paragraph once trailing lines buffer >= 24 chars
+    const candidate = full.slice(0, lastLineEnd);
+    const unclosedInlineTick = (candidate.match(/(?<!`)`(?!`)/g) || []).length % 2 === 1;
+    const unclosedBold = (candidate.match(/\*\*/g) || []).length % 2 === 1;
+    if (!unclosedInlineTick && !unclosedBold) {
+      cutAt = lastLineEnd;
+    }
+  }
+
+  const safePrefix = cutAt > 0 ? full.slice(0, cutAt) : "";
+  if (safePrefix.length > prev.length && safePrefix.startsWith(prev)) {
+    return {
+      delta: safePrefix.slice(prev.length),
+      emitted: safePrefix
+    };
+  }
+  return { delta: "", emitted: prev };
+}
+
+/**
+ * Compute the remaining tail to append when final high-fidelity Markdown arrives
+ * after partial streaming, preventing duplicate output.
+ */
+export function computeFinalStreamTail(emittedText, finalBody) {
+  const emitted = String(emittedText || "").replace(/\r\n/g, "\n");
+  const finalStr = String(finalBody || "").replace(/\r\n/g, "\n");
+  if (!emitted) return finalStr;
+  if (!finalStr) return "";
+  if (finalStr.startsWith(emitted)) {
+    return finalStr.slice(emitted.length);
+  }
+  // Anchor by the tail of already-emitted text (handles minor formatting upgrades from native copy)
+  const trimmedEmitted = emitted.trimEnd();
+  for (const win of [80, 48, 24]) {
+    if (trimmedEmitted.length < win) continue;
+    const anchor = trimmedEmitted.slice(-win);
+    const idx = finalStr.lastIndexOf(anchor);
+    if (idx >= 0) {
+      const after = finalStr.slice(idx + anchor.length);
+      return after.replace(/^\n?/, emitted.endsWith("\n") ? "" : "\n");
+    }
+  }
+  // Normalized comparison fallback (ignore whitespace & markdown decoration differences)
+  const norm = (s) => s.replace(/[\s*_`#>|[\]()]/g, "");
+  const emittedNorm = norm(trimmedEmitted);
+  const finalNorm = norm(finalStr);
+  if (emittedNorm.length >= 20 && finalNorm.startsWith(emittedNorm)) {
+    // Find approximate cut line by matching remaining normalized suffix length
+    const remainNormLen = finalNorm.length - emittedNorm.length;
+    if (remainNormLen <= 0) return "";
+    let acc = 0;
+    let cutIdx = finalStr.length;
+    for (let i = finalStr.length - 1; i >= 0; i--) {
+      if (!/[\s*_`#>|[\]()]/.test(finalStr[i])) acc += 1;
+      if (acc >= remainNormLen) {
+        cutIdx = i;
+        break;
+      }
+    }
+    const tail = finalStr.slice(cutIdx).trimStart();
+    return tail ? (emitted.endsWith("\n") ? tail : `\n${tail}`) : "";
+  }
+  if (finalStr.length <= emitted.length) return "";
+  return "";
+}
+
 export function buildSetupAndSendRunCode(cfg) {
   const rawContinueUrl = typeof cfg.continueUrl === "string" ? cfg.continueUrl.trim() : "";
   if (rawContinueUrl && !isValidGeminiAppUrl(rawContinueUrl)) {
@@ -297,7 +467,18 @@ export function buildSetupAndSendRunCode(cfg) {
       }
 
       const ready = await page.waitForSelector('button[aria-label*="模式选择器"], button[aria-label*="上传和工具"], button[aria-label*="Upload"]', { timeout: 20000 });
-      await page.waitForTime(700);
+      await page.waitForTime(250);
+      const waitSnapMatch = async (pred, maxMs = 2000, stepMs = 180) => {
+        const deadline = Date.now() + maxMs;
+        let lastSnap = await page.snapshot({ mode: "interactive" });
+        while (Date.now() < deadline) {
+          const hit = pred(lastSnap);
+          if (hit) return { snap: lastSnap, hit };
+          await page.waitForTime(stepMs);
+          lastSnap = await page.snapshot({ mode: "interactive" });
+        }
+        return { snap: lastSnap, hit: pred(lastSnap) };
+      };
       if (CFG.continueUrl) {
         const checkInvalid = await page.evaluateInPage(() => {
           const text = document.body ? document.body.innerText || "" : "";
@@ -341,7 +522,7 @@ export function buildSetupAndSendRunCode(cfg) {
         if (tempBtn) {
           await page.click(tempBtn.ref);
           await page.waitForText("关闭临时对话", { timeout: 6000 });
-          await page.waitForTime(500);
+          await page.waitForTime(180);
           snap = await page.snapshot({ mode: "interactive" });
           notes.push("临时对话已开启");
         }
@@ -349,7 +530,7 @@ export function buildSetupAndSendRunCode(cfg) {
         notes.push("已进入原网页链接续聊");
       }
 
-      // 2. Select model & thinking level (verified roles: menuitemradio / menuitem)
+      // 2. Select model & thinking level with readback verification + automatic retry
       const MODEL_MATCHERS = {
         carbon: [isRoleWith("menuitemradio", "4 Carbon"), isRoleWith("menuitemradio", "Carbon"), isRoleWith("menuitem", "4 Carbon")],
         neon: [isRoleWith("menuitemradio", "4 Neon"), isRoleWith("menuitemradio", "Neon"), isRoleWith("menuitem", "4 Neon")],
@@ -368,59 +549,90 @@ export function buildSetupAndSendRunCode(cfg) {
         isRoleWith("button", "Switch model")
       ];
 
-      if (CFG.model) {
-        let picker = findRef(snap.text, PICKER_MATCHERS);
-        if (picker) {
-          await page.click(picker.ref);
-          await page.waitForTime(500);
-          snap = await page.snapshot({ mode: "interactive" });
-          const targetModel = findRef(snap.text, MODEL_MATCHERS[CFG.model] || [isRoleWith("menuitemradio", CFG.model)]);
-          if (targetModel) {
-            await page.click(targetModel.ref);
-            await page.waitForTime(550);
-            snap = await page.snapshot({ mode: "interactive" });
-            notes.push("已切模型:" + targetModel.line);
-          } else {
-            notes.push("未找到模型菜单项:" + CFG.model);
-          }
+      const pickerMatches = (line) => {
+        const raw = String(line || "");
+        if (!raw) return false;
+        const m = raw.match(/当前模式为[“"]([^”"]+)[”"]/) || raw.match(/Current mode[:\s]+[“"]([^”"]+)[”"]/i);
+        const cur = (m && m[1] ? m[1] : raw).toLowerCase();
+        const mk = String(CFG.model || "").toLowerCase();
+        if (!mk) return true;
+        if (mk === "auto") return /自动|\bauto\b/i.test(cur);
+        if (!cur.includes(mk)) return false;
+        const tk = String(CFG.thinking || "").toLowerCase();
+        if (tk === "high") return /(高|\bhigh\b)/i.test(cur);
+        if (tk === "medium") return /(中|\bmedium\b)/i.test(cur);
+        if (tk === "low") return !/(高|中|\bhigh\b|\bmedium\b)/i.test(cur);
+        return true;
+      };
 
-          if (CFG.model !== "auto") {
-            let thinkEntry = findRef(snap.text, [
-              isRoleWith("menuitem", "思考等级"),
-              isRoleWith("menuitem", "Thinking")
-            ]);
-            if (!thinkEntry) {
-              picker = findRef(snap.text, PICKER_MATCHERS);
-              if (picker) {
-                await page.click(picker.ref);
-                await page.waitForTime(500);
-                snap = await page.snapshot({ mode: "interactive" });
-                thinkEntry = findRef(snap.text, [
-                  isRoleWith("menuitem", "思考等级"),
-                  isRoleWith("menuitem", "Thinking")
-                ]);
-              }
-            }
-            if (thinkEntry) {
-              await page.click(thinkEntry.ref);
-              await page.waitForTime(500);
+      let modelVerified = true;
+      if (CFG.model) {
+        const initPicker = findRef(snap.text, PICKER_MATCHERS);
+        if (initPicker && pickerMatches(initPicker.line)) {
+          notes.push("模型与思考等级已命中目标，跳过重复切换");
+        } else {
+          modelVerified = false;
+          for (let switchTry = 0; switchTry < 2; switchTry++) {
+            let picker = findRef(snap.text, PICKER_MATCHERS);
+            if (!picker) break;
+            await page.click(picker.ref);
+            const mWait = await waitSnapMatch((s) => findRef(s.text, MODEL_MATCHERS[CFG.model] || [isRoleWith("menuitemradio", CFG.model)]), 1800, 150);
+            snap = mWait.snap;
+            const targetModel = mWait.hit;
+            if (targetModel) {
+              await page.click(targetModel.ref);
+              await page.waitForTime(260);
               snap = await page.snapshot({ mode: "interactive" });
-              const targetThink = findRef(snap.text, THINK_MATCHERS[CFG.thinking] || THINK_MATCHERS.medium);
-              if (targetThink) {
-                await page.click(targetThink.ref);
-                await page.waitForTime(500);
-                notes.push("已切思考:" + targetThink.line);
+              notes.push("已切模型:" + targetModel.line);
+            } else {
+              notes.push("未找到模型菜单项:" + CFG.model);
+            }
+
+            if (CFG.model !== "auto") {
+              const findThinkEntry = (s) => findRef(s.text, [
+                isRoleWith("menuitem", "思考等级"),
+                isRoleWith("menuitem", "Thinking")
+              ]);
+              let thinkEntry = findThinkEntry(snap);
+              if (!thinkEntry) {
+                picker = findRef(snap.text, PICKER_MATCHERS);
+                if (picker) {
+                  await page.click(picker.ref);
+                  const tWait = await waitSnapMatch(findThinkEntry, 1600, 150);
+                  snap = tWait.snap;
+                  thinkEntry = tWait.hit;
+                }
+              }
+              if (thinkEntry) {
+                await page.click(thinkEntry.ref);
+                const optWait = await waitSnapMatch((s) => findRef(s.text, THINK_MATCHERS[CFG.thinking] || THINK_MATCHERS.medium), 1600, 150);
+                snap = optWait.snap;
+                const targetThink = optWait.hit;
+                if (targetThink) {
+                  await page.click(targetThink.ref);
+                  await page.waitForTime(260);
+                  notes.push("已切思考:" + targetThink.line);
+                }
               }
             }
+            await page.press("Escape");
+            await page.waitForTime(200);
+            snap = await page.snapshot({ mode: "interactive" });
+            const checkPicker = findRef(snap.text, PICKER_MATCHERS);
+            if (checkPicker && pickerMatches(checkPicker.line)) {
+              modelVerified = true;
+              break;
+            }
+            notes.push(`第 ${switchTry + 1} 次模型回读未命中目标，自动纠偏重试`);
           }
-          await page.press("Escape");
-          await page.waitForTime(300);
-          snap = await page.snapshot({ mode: "interactive" });
         }
       }
 
       const verifiedPicker = findRef(snap.text, PICKER_MATCHERS);
       const actualPickerLine = verifiedPicker ? verifiedPicker.line : "";
+      if (CFG.model && actualPickerLine) {
+        modelVerified = pickerMatches(actualPickerLine);
+      }
 
       // 3. Toggle Google Search if requested
       if (CFG.webSearch) {
@@ -530,29 +742,38 @@ export function buildSetupAndSendRunCode(cfg) {
         return pack({ ok: false, blocked: true, reason: "未找到 Gemini 主输入框，已保留页面供检查。", pageId: page.id, url: snap.url || "" });
       }
       await page.click(inputRef.ref);
-      await page.waitForTime(150);
+      await page.waitForTime(120);
       await page.insertText(CFG.promptText);
-      await page.waitForTime(500);
-      snap = await page.snapshot({ mode: "interactive" });
-
-      const sendBtn = findRef(snap.text, [
+      const sendWait = await waitSnapMatch((s) => findRef(s.text, [
         isExactButton("发送"),
         isExactButton("Send message"),
         isExactButton("Send"),
         isRoleWith("button", "发送"),
         isRoleWith("button", "Send")
-      ]);
+      ]), 2200, 180);
+      snap = sendWait.snap;
+      const sendBtn = sendWait.hit;
       if (!sendBtn) {
         return pack({ ok: false, blocked: true, reason: "提示词已写入但未找到发送按钮，已保留页面供检查。", pageId: page.id, url: snap.url || "" });
       }
       await page.click(sendBtn.ref);
-      await page.waitForTime(1500);
+      // Wait adaptively until generation starts or Stop button appears (max 2s)
+      for (let sw = 0; sw < 10; sw++) {
+        await page.waitForTime(200);
+        const startedRes = await page.evaluateInPage((baseCount) => {
+          const stopBtn = document.querySelector('button[aria-label*="停止"], button[aria-label*="Stop"]');
+          if (stopBtn && stopBtn.offsetParent !== null && !stopBtn.disabled) return true;
+          return document.querySelectorAll("message-content").length > baseCount;
+        }, baselineCount);
+        if (startedRes?.value) break;
+      }
 
       return pack({
         ok: true,
         pageId: page.id,
         baselineCount,
         actualPickerLine,
+        modelVerified,
         uploadedNames,
         notes
       });
@@ -562,11 +783,21 @@ export function buildSetupAndSendRunCode(cfg) {
   return `return (${scriptBody.toString()})(${cfgJson});`;
 }
 
-export function buildPollAndExtractRunCode({ pageId, baselineCount = 0, maxWaitMs = 42_000 }) {
+export function buildPollAndExtractRunCode({
+  pageId,
+  baselineCount = 0,
+  maxWaitMs = 42_000,
+  streamChunkMs = 0,
+  lastReportedLen = 0,
+  preferNativeCopy = true
+}) {
   const argJson = JSON.stringify({
     pageId: Number(pageId),
     baselineCount: Number(baselineCount),
     maxWaitMs: Number(maxWaitMs),
+    streamChunkMs: Math.max(0, Number(streamChunkMs) || 0),
+    lastReportedLen: Math.max(0, Number(lastReportedLen) || 0),
+    preferNativeCopy: Boolean(preferNativeCopy),
     resultBegin: RESULT_BEGIN,
     resultEnd: RESULT_END
   });
@@ -578,6 +809,110 @@ export function buildPollAndExtractRunCode({ pageId, baselineCount = 0, maxWaitM
       const startAt = Date.now();
       let lastText = "";
       let stableHits = 0;
+
+      const tryNativeCopyMarkdown = async () => {
+        if (!ARG.preferNativeCopy) return "";
+        try {
+          const res = await page.evaluateInPage(async () => {
+            const modelResponses = Array.from(document.querySelectorAll("model-response"));
+            const lastResp = modelResponses.length > 0 ? modelResponses[modelResponses.length - 1] : null;
+            if (!lastResp) return "";
+            const btns = Array.from(lastResp.querySelectorAll("button"));
+            let copyBtn = null;
+            for (let i = btns.length - 1; i >= 0; i--) {
+              const b = btns[i];
+              if (!b || b.disabled || b.offsetParent === null) continue;
+              if (b.closest("pre, code-block, .code-block, .code-block-decoration, message-content")) continue;
+              const label = (b.getAttribute("aria-label") || b.getAttribute("mattooltip") || b.getAttribute("data-test-id") || b.innerText || "").trim();
+              if (/^(复制|复制回答|复制回复|Copy|Copy response|Copy text)$/i.test(label) || /copy-button|copy_response|复制回答|Copy response/i.test(label)) {
+                copyBtn = b;
+                break;
+              }
+            }
+            if (!copyBtn) return "";
+
+            let captured = "";
+            const clip = navigator.clipboard;
+            const origWriteText = clip && typeof clip.writeText === "function" ? clip.writeText : null;
+            const origWrite = clip && typeof clip.write === "function" ? clip.write : null;
+            let patchedWriteText = false;
+            let patchedWrite = false;
+            const onCopy = (ev) => {
+              try {
+                const dt = ev.clipboardData;
+                if (dt && typeof dt.setData === "function") {
+                  const origSetData = dt.setData.bind(dt);
+                  dt.setData = (type, data) => {
+                    if (type === "text/plain" && data) captured = String(data);
+                    try { return origSetData(type, data); } catch {}
+                  };
+                }
+              } catch {}
+              ev.preventDefault();
+            };
+            document.addEventListener("copy", onCopy, true);
+            try {
+              if (clip) {
+                try {
+                  Object.defineProperty(clip, "writeText", {
+                    configurable: true,
+                    writable: true,
+                    value: async (text) => {
+                      if (typeof text === "string" && text.trim()) captured = text;
+                    }
+                  });
+                  patchedWriteText = true;
+                } catch {}
+                try {
+                  Object.defineProperty(clip, "write", {
+                    configurable: true,
+                    writable: true,
+                    value: async (items) => {
+                      try {
+                        for (const item of items || []) {
+                          if (item && typeof item.getType === "function" && Array.isArray(item.types) && item.types.includes("text/plain")) {
+                            const blob = await item.getType("text/plain");
+                            const txt = await blob.text();
+                            if (txt && txt.trim()) captured = txt;
+                          }
+                        }
+                      } catch {}
+                    }
+                  });
+                  patchedWrite = true;
+                } catch {}
+              }
+              if (!patchedWriteText && !patchedWrite) return "";
+              copyBtn.click();
+              await new Promise((r) => setTimeout(r, 220));
+              return String(captured || "").trim();
+            } finally {
+              document.removeEventListener("copy", onCopy, true);
+              if (clip && patchedWriteText) {
+                try {
+                  if (origWriteText) {
+                    Object.defineProperty(clip, "writeText", { configurable: true, writable: true, value: origWriteText });
+                  } else {
+                    delete clip.writeText;
+                  }
+                } catch {}
+              }
+              if (clip && patchedWrite) {
+                try {
+                  if (origWrite) {
+                    Object.defineProperty(clip, "write", { configurable: true, writable: true, value: origWrite });
+                  } else {
+                    delete clip.write;
+                  }
+                } catch {}
+              }
+            }
+          });
+          return String(res?.value ?? res ?? "").trim();
+        } catch {
+          return "";
+        }
+      };
 
       const readState = async () => {
         const res = await page.evaluateInPage((baseCount) => {
@@ -602,7 +937,15 @@ export function buildPollAndExtractRunCode({ pageId, baselineCount = 0, maxWaitM
           const toCleanMarkdown = (root) => {
             if (!root) return "";
             const SKIP_SELECTOR = "button, mat-icon, .code-block-decoration, .buttons, source-footnote, sources-carousel-inline, .attachment-chip, .citation-chip, sup.citation, [aria-hidden='true']";
-            const walk = (node) => {
+            const makeFence = (codeStr) => {
+              let maxT = 0;
+              const ms = String(codeStr || "").match(/`+/g);
+              if (ms) {
+                for (const m of ms) if (m.length > maxT) maxT = m.length;
+              }
+              return "`".repeat(Math.max(3, maxT + 1));
+            };
+            const walk = (node, ctx = { listDepth: 0 }) => {
               if (!node) return "";
               if (node.nodeType === 3) {
                 return node.nodeValue || "";
@@ -611,7 +954,10 @@ export function buildPollAndExtractRunCode({ pageId, baselineCount = 0, maxWaitM
               if (node.matches && node.matches(".katex, .math-inline, .math-block")) {
                 const ann = node.querySelector("annotation");
                 const tex = ann ? (ann.textContent || "").trim() : "";
-                if (tex) return "`" + tex.replace(/\\text\{([^}]*)\}/g, "$1").replace(/\\circ/g, "°").replace(/\\approx/g, "≈").replace(/\\sim/g, "~") + "`";
+                const isBlock = node.matches(".math-block, .katex-display");
+                if (tex) {
+                  return isBlock ? ("\n\n$$\n" + tex + "\n$$\n\n") : ("$" + tex + "$");
+                }
                 return (node.textContent || "").trim();
               }
               if (node.matches && node.matches(SKIP_SELECTOR) && !node.closest("pre")) return "";
@@ -623,16 +969,34 @@ export function buildPollAndExtractRunCode({ pageId, baselineCount = 0, maxWaitM
                 const cls = (codeEl && codeEl.className) || "";
                 const langMatch = cls.match(/language-([a-zA-Z0-9_+-]+)/);
                 const lang = langMatch ? langMatch[1] : "";
-                const codeText = (codeEl ? codeEl.textContent : node.textContent) || "";
-                return "\n\n```" + lang + "\n" + codeText.replace(/\n$/, "") + "\n```\n\n";
+                const codeText = ((codeEl ? codeEl.textContent : node.textContent) || "").replace(/\n$/, "");
+                const fence = makeFence(codeText);
+                return "\n\n" + fence + lang + "\n" + codeText + "\n" + fence + "\n\n";
               }
               if (tag === "code") {
                 const t = (node.textContent || "").trim();
-                return t ? "`" + t + "`" : "";
+                if (!t) return "";
+                return t.includes("`") ? ("`` " + t + " ``") : ("`" + t + "`");
+              }
+              if (tag === "a") {
+                let innerA = "";
+                for (const child of node.childNodes) innerA += walk(child, ctx);
+                const label = innerA.trim();
+                const href = (node.getAttribute("href") || "").trim();
+                if (href && /^https?:\/\//i.test(href) && label) {
+                  return "[" + label + "](" + href + ")";
+                }
+                return label || href;
               }
               if (tag === "table") {
                 const rows = Array.from(node.querySelectorAll("tr")).map((tr) =>
-                  Array.from(tr.children).map((cell) => walk(cell).replace(/\s+/g, " ").trim())
+                  Array.from(tr.children).map((cell) =>
+                    walk(cell, ctx)
+                      .replace(/\n+/g, "<br>")
+                      .replace(/\|/g, "\\|")
+                      .replace(/[ \t]+/g, " ")
+                      .trim()
+                  )
                 ).filter((r) => r.length > 0);
                 if (rows.length === 0) return "";
                 const cols = Math.max(...rows.map((r) => r.length));
@@ -644,8 +1008,30 @@ export function buildPollAndExtractRunCode({ pageId, baselineCount = 0, maxWaitM
                 const sep = "| " + Array(cols).fill(":---").join(" | ") + " |";
                 return "\n\n" + [norm[0], sep, ...norm.slice(1)].join("\n") + "\n\n";
               }
+              if (tag === "ul" || tag === "ol") {
+                const isOl = tag === "ol";
+                const startNum = isOl ? Math.max(1, parseInt(node.getAttribute("start") || "1", 10) || 1) : 1;
+                const indent = "  ".repeat(ctx.listDepth || 0);
+                let idx = startNum;
+                const items = [];
+                for (const child of node.children) {
+                  if (!child || child.tagName.toLowerCase() !== "li") continue;
+                  let itemInner = "";
+                  for (const grand of child.childNodes) {
+                    itemInner += walk(grand, { listDepth: (ctx.listDepth || 0) + 1 });
+                  }
+                  const t = itemInner.trim().replace(/\n{2,}/g, "\n" + indent + "  ");
+                  if (t) {
+                    const marker = isOl ? (idx + ". ") : "- ";
+                    items.push(indent + marker + t);
+                    idx += 1;
+                  }
+                }
+                if (items.length === 0) return "";
+                return (ctx.listDepth > 0 ? "\n" : "\n\n") + items.join("\n") + (ctx.listDepth > 0 ? "" : "\n\n");
+              }
               let inner = "";
-              for (const child of node.childNodes) inner += walk(child);
+              for (const child of node.childNodes) inner += walk(child, ctx);
               if (/^h[1-6]$/.test(tag)) {
                 const level = Math.min(6, Math.max(1, Number(tag[1]) || 2));
                 const t = inner.trim();
@@ -663,9 +1049,6 @@ export function buildPollAndExtractRunCode({ pageId, baselineCount = 0, maxWaitM
                 const t = inner.trim().replace(/\n{2,}/g, "\n  ");
                 return t ? "\n- " + t : "";
               }
-              if (tag === "ul" || tag === "ol") {
-                return "\n" + inner.trim() + "\n\n";
-              }
               if (tag === "p" || tag === "blockquote") {
                 const t = inner.trim();
                 if (!t) return "";
@@ -675,7 +1058,7 @@ export function buildPollAndExtractRunCode({ pageId, baselineCount = 0, maxWaitM
               }
               return inner;
             };
-            return walk(root)
+            return walk(root, { listDepth: 0 })
               .replace(/\r\n/g, "\n")
               .replace(/[ \t]+\n/g, "\n")
               .replace(/\n{3,}/g, "\n\n")
@@ -683,6 +1066,13 @@ export function buildPollAndExtractRunCode({ pageId, baselineCount = 0, maxWaitM
           };
 
           const text = toCleanMarkdown(panel);
+          let thoughtPreview = "";
+          if (lastModelResp && typeof lastModelResp.querySelector === "function") {
+            const thoughtEl = lastModelResp.querySelector("model-thoughts, .thoughts-header, [data-test-id*='thought'], [aria-label*='思考']");
+            if (thoughtEl) {
+              thoughtPreview = (thoughtEl.innerText || "").replace(/\s+/g, " ").trim().slice(0, 120);
+            }
+          }
           const hasNewTurnContainer =
             nodes.length > baseCount ||
             modelResponses.length > baseCount ||
@@ -738,6 +1128,7 @@ export function buildPollAndExtractRunCode({ pageId, baselineCount = 0, maxWaitM
             url,
             isGenerating: isStopVisible,
             thinkingActive,
+            thoughtPreview,
             stuckSearching,
             errorBanner,
             hasRetryButton,
@@ -786,12 +1177,15 @@ export function buildPollAndExtractRunCode({ pageId, baselineCount = 0, maxWaitM
           if (curText === lastText) {
             stableHits += 1;
             if (stableHits >= 2) {
+              const nativeMd = await tryNativeCopyMarkdown();
+              const useNative = Boolean(nativeMd && nativeMd.length >= Math.floor(curText.length * 0.7));
               return pack({
                 ok: true,
                 done: true,
                 pageId: ARG.pageId,
                 url: st.url || "",
-                text: curText
+                text: useNative ? nativeMd : curText,
+                extractMethod: useNative ? "native-copy" : "dom-markdown"
               });
             }
           } else {
@@ -802,7 +1196,7 @@ export function buildPollAndExtractRunCode({ pageId, baselineCount = 0, maxWaitM
           lastText = "";
           stableHits = 0;
           emptyIdleHits += 1;
-          if (st.errorBanner || emptyIdleHits >= 12) {
+          if (st.errorBanner || emptyIdleHits >= 16) {
             return pack({
               ok: true,
               done: false,
@@ -818,8 +1212,27 @@ export function buildPollAndExtractRunCode({ pageId, baselineCount = 0, maxWaitM
           emptyIdleHits = 0;
           lastText = curText;
           stableHits = 0;
+          if (
+            ARG.streamChunkMs > 0 &&
+            st.hasNewResponse &&
+            curText.length > ARG.lastReportedLen + 40 &&
+            Date.now() - startAt >= ARG.streamChunkMs
+          ) {
+            return pack({
+              ok: true,
+              done: false,
+              streaming: true,
+              pageId: ARG.pageId,
+              url: st.url || "",
+              isGenerating: Boolean(st.isGenerating),
+              thinkingActive: Boolean(st.thinkingActive),
+              thoughtPreview: String(st.thoughtPreview || ""),
+              partialLen: curText.length,
+              partialText: curText
+            });
+          }
         }
-        await page.waitForTime(2000);
+        await page.waitForTime(1200);
       }
 
       const finalSt = await readState();
@@ -833,14 +1246,15 @@ export function buildPollAndExtractRunCode({ pageId, baselineCount = 0, maxWaitM
         streamError: finalMidStreamError,
         hasRetryButton: Boolean(finalSt.hasRetryButton),
         errorBanner: Boolean(finalSt.errorBanner),
-        stalledEmpty: Boolean(!finalMidStreamError && !finalSt.isGenerating && finalText.length === 0 && emptyIdleHits >= 8),
+        stalledEmpty: Boolean(!finalMidStreamError && !finalSt.isGenerating && finalText.length === 0 && emptyIdleHits >= 10),
         stuckSearching: Boolean(finalSt.stuckSearching),
         pageId: ARG.pageId,
         url: finalSt.url || "",
         isGenerating: Boolean(finalSt.isGenerating),
         thinkingActive: Boolean(finalSt.thinkingActive),
+        thoughtPreview: String(finalSt.thoughtPreview || ""),
         partialLen: finalText.length,
-        ...(finalMidStreamError ? { partialText: finalText } : {})
+        ...(finalText ? { partialText: finalText } : {})
       });
     })();
   };

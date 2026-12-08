@@ -35,7 +35,8 @@ export {
   readLatestIndex,
   updateLatestIndex,
   packReviewMaterials,
-  archiveWebGeminiResult
+  archiveWebGeminiResult,
+  evaluateOutputQuality
 } from "./src/outsource/materials-and-archive.js";
 
 export {
@@ -49,7 +50,10 @@ export {
   buildClosePageRunCode,
   cleanExtractedGeminiBody,
   fetchWebGeminiPage,
-  parseActualModelLabel
+  parseActualModelLabel,
+  doesPickerLineMatchTarget,
+  computeSafeStreamDelta,
+  computeFinalStreamTail
 } from "./src/outsource/browser-mcp.js";
 
 export {
@@ -59,5 +63,6 @@ export {
   resolveWebGeminiTransport,
   describeWebGeminiChannel,
   getDefaultWebGeminiQueueStatus,
+  diagnoseWebGeminiEnvironment,
   executeWebGeminiDirect
 } from "./src/outsource/direct-engine.js";

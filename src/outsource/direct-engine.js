@@ -40,7 +40,8 @@ import {
   resolveLatestIndexPath,
   readLatestIndex,
   packReviewMaterials,
-  archiveWebGeminiResult
+  archiveWebGeminiResult,
+  evaluateOutputQuality
 } from "./materials-and-archive.js";
 import {
   extractMarkedJsonFromRunResult,
@@ -51,7 +52,10 @@ import {
   buildReloadAndCheckRunCode,
   buildClosePageRunCode,
   cleanExtractedGeminiBody,
-  parseActualModelLabel
+  parseActualModelLabel,
+  doesPickerLineMatchTarget,
+  computeSafeStreamDelta,
+  computeFinalStreamTail
 } from "./browser-mcp.js";
 
 const HELD_PROCESS_LOCKS = new Map();
@@ -578,6 +582,106 @@ export function getDefaultWebGeminiQueueStatus(mcpUrl = DEFAULT_MCP_URL) {
 }
 
 /**
+ * Unified one-shot environment diagnostics for both official Gemini.app (desktop)
+ * and BrowserOS neo (web), plus queue lock & recent archive health.
+ */
+export async function diagnoseWebGeminiEnvironment({
+  cwd = "",
+  mcpConfigPath,
+  serverUrl,
+  clientFactory,
+  desktopChecker = checkGeminiDesktopAvailable,
+  execCua,
+  signal
+} = {}) {
+  const mcpUrl = serverUrl || resolveBrowserOsMcpUrl(mcpConfigPath);
+  const queue = getDefaultWebGeminiQueueStatus(mcpUrl);
+
+  const checkDesktop = async () => {
+    try {
+      const res = await desktopChecker({ execCua, signal });
+      return {
+        available: Boolean(res?.available),
+        title: res?.title || "",
+        reason: res?.available ? "官方桌面端主窗口就绪（支持纯后台直通）" : (res?.reason || "官方桌面端不可用")
+      };
+    } catch (err) {
+      return { available: false, title: "", reason: err instanceof Error ? err.message : String(err) };
+    }
+  };
+
+  const checkWeb = async () => {
+    const client = typeof clientFactory === "function"
+      ? clientFactory({ serverUrl: mcpUrl })
+      : new BrowserOsMcpClient({ serverUrl: mcpUrl });
+    try {
+      const started = Date.now();
+      await client.initialize({ signal });
+      let geminiTabCount = 0;
+      let totalTabs = 0;
+      try {
+        const tabsRes = await client.callTool("tabs", { action: "list" }, { signal, timeoutMs: 8_000 });
+        const text = Array.isArray(tabsRes?.content) ? tabsRes.content.map((c) => c?.text || "").join("\n") : "";
+        const urlMatches = text.match(/https?:\/\/[^\s"'<>]+/g) || [];
+        totalTabs = urlMatches.length;
+        geminiTabCount = urlMatches.filter((u) => /gemini\.google\.com/i.test(u)).length;
+      } catch {
+        // Non-fatal if tabs tool is restricted
+      }
+      return {
+        available: true,
+        mcpUrl,
+        latencyMs: Math.max(1, Date.now() - started),
+        totalTabs,
+        geminiTabCount,
+        reason: "BrowserOS neo MCP 握手正常"
+      };
+    } catch (err) {
+      return {
+        available: false,
+        mcpUrl,
+        latencyMs: 0,
+        totalTabs: 0,
+        geminiTabCount: 0,
+        reason: err instanceof Error ? err.message : String(err)
+      };
+    }
+  };
+
+  const [desktop, web] = await Promise.all([checkDesktop(), checkWeb()]);
+  const latest = cwd ? readLatestIndex(cwd) : null;
+  const recommendations = [];
+  if (!desktop.available && process.platform === "darwin") {
+    recommendations.push("打开 macOS 官方 Gemini.app（保持未最小化留在后台，界面设为简体中文）可获得最稳定的纯后台主通道。");
+  }
+  if (!web.available) {
+    recommendations.push(`确认专属浏览器 BrowserOS neo 已启动并监听 ${mcpUrl}（用于图片、扫描件、联网或超 600K 大包）。`);
+  }
+  if (desktop.available && web.available) {
+    recommendations.push("双通道全部健康：默认自动模式将优先走官方桌面端，遇图片/联网/续聊/超大包自动平滑切网页版。");
+  }
+
+  return {
+    ok: desktop.available || web.available,
+    checkedAt: new Date().toISOString(),
+    desktop,
+    web,
+    queue,
+    latest: latest?.latest
+      ? {
+          role: latest.latest.role,
+          actualLabel: latest.latest.actualLabel,
+          qualityStatus: latest.latest.qualityStatus || "PASS",
+          charCount: latest.latest.charCount || 0,
+          resultFile: latest.latest.resultFile || "",
+          createdAt: latest.latest.createdAt || ""
+        }
+      : null,
+    recommendations
+  };
+}
+
+/**
  * End-to-end direct Web Gemini execution generator.
  * Yields:
  *   { kind: "progress", text: string }
@@ -604,6 +708,8 @@ export async function* executeWebGeminiDirect({
   maxPollRounds = 22,
   extraStreamingRounds = 4,
   pollWindowMs = 42_000,
+  streamChunks = true,
+  streamChunkMs = 3_500,
   maxRefusalRetries = 1,
   refusalRetryDelayMs = 3_000,
   maxStreamErrorRetries = 1,
@@ -852,10 +958,24 @@ export async function* executeWebGeminiDirect({
     let finalBody = "";
     let finalUrl = "";
     let finalThinkingLabel = thinkingLabel;
+    let extractMethod = "";
     let done = false;
     let finalWebSearch = effectiveWebSearch;
     let finalKeepHistory = effectiveKeepHistory;
     let finalContinueUrl = resolvedContinueUrl;
+    let streamedEmitted = "";
+    const STREAM_UNLOCK_MIN_CHARS = 180;
+    const emitSafeDelta = (snapshotText) => {
+      if (!streamChunks) return null;
+      const cleanedSnap = cleanExtractedGeminiBody(snapshotText || "", []);
+      if (cleanedSnap.length < STREAM_UNLOCK_MIN_CHARS) return null;
+      const { delta, emitted } = computeSafeStreamDelta(streamedEmitted, cleanedSnap);
+      if (delta) {
+        streamedEmitted = emitted;
+        return delta;
+      }
+      return null;
+    };
 
     // ── 通道一：官方桌面端 Gemini.app（auto 优先 / desktop 强制），失败时 auto 平滑回退网页版 ──
     if (transportMode !== "web") {
@@ -891,7 +1011,10 @@ export async function* executeWebGeminiDirect({
             ...(execCua ? { execCua } : {})
           })) {
             if (dev?.kind === "progress" && dev.text) yield { kind: "progress", text: dev.text };
-            else if (dev?.kind === "result") dres = dev;
+            else if (dev?.kind === "partial" && dev.text) {
+              const delta = emitSafeDelta(dev.text);
+              if (delta) yield { kind: "delta", text: delta };
+            } else if (dev?.kind === "result") dres = dev;
           }
         } catch (err) {
           if (signal?.aborted) throw err;
@@ -905,6 +1028,7 @@ export async function* executeWebGeminiDirect({
           } else {
             desktopOk = dres;
             channel = "desktop";
+            extractMethod = "desktop-ax";
             finalBody = cleaned || dres.body;
             actualLabel = dres.actualLabel || actualLabel;
             finalWebSearch = false;
@@ -1041,6 +1165,11 @@ export async function* executeWebGeminiDirect({
         ? parseActualModelLabel(setupRes.actualPickerLine, "4 Hydrogen", "高")
         : parseActualModelLabel(setupRes.actualPickerLine, modelName, thinkingLabel);
       if (hydrogenActive) finalThinkingLabel = "高";
+      const expectedModelForVerify = hydrogenActive ? "hydrogen" : (state?.model || "neon");
+      const expectedThinkForVerify = hydrogenActive ? "high" : (state?.thinking || "medium");
+      const modelVerified = setupRes.modelVerified !== undefined
+        ? Boolean(setupRes.modelVerified)
+        : (!setupRes.actualPickerLine || doesPickerLineMatchTarget(setupRes.actualPickerLine, expectedModelForVerify, expectedThinkForVerify));
       writeLog("web-gemini submitted", {
         pageId,
         attempt,
@@ -1048,18 +1177,21 @@ export async function* executeWebGeminiDirect({
         continueUrl: attemptContinueUrl || "(new)",
         webSearch: attemptWebSearch,
         actualLabel,
+        modelVerified,
         uploaded: setupRes.uploadedNames,
         notes: setupRes.notes
       });
 
       yield {
         kind: "progress",
-        text: `🚀 已成功提交给网页双子星（实测生效：**${actualLabel}**${roleId !== "none" ? ` · 角色：${roleInfo.label}` : ""}${setupRes.uploadedNames?.length ? ` · 已挂载附件：${setupRes.uploadedNames.join("、")}` : ""}），正在等待网页端思考与输出…\n`
+        text: `🚀 已成功提交给网页双子星（实测生效：**${actualLabel}**${!modelVerified ? " · ⚠️ 与预期档位有偏差，请留意" : ""}${roleId !== "none" ? ` · 角色：${roleInfo.label}` : ""}${setupRes.uploadedNames?.length ? ` · 已挂载附件：${setupRes.uploadedNames.join("、")}` : ""}），正在等待网页端思考与输出…\n`
       };
 
       finalBody = "";
       finalUrl = "";
+      extractMethod = "";
       done = false;
+      streamedEmitted = "";
 
       let totalRounds = maxPollRounds;
       let extendedStreaming = false;
@@ -1069,6 +1201,9 @@ export async function* executeWebGeminiDirect({
       let lastPartialLen = 0;
       let stalledPartialRounds = 0;
       let lastProgressGrew = false;
+      let lastThoughtReported = "";
+      let lastHeartbeatAt = Date.now();
+      const maxWallMs = Math.max(180_000, (maxPollRounds + extraStreamingRounds + 2) * pollWindowMs);
       const formatPartialNote = (rawPartial) => {
         const cleaned = cleanExtractedGeminiBody(rawPartial || "", setupRes.uploadedNames);
         if (!cleaned) return { partialBody: "", snippet: "" };
@@ -1081,7 +1216,8 @@ export async function* executeWebGeminiDirect({
         };
       };
       try {
-        for (let round = 1; round <= totalRounds; round++) {
+        let round = 0;
+        while (round < totalRounds && Date.now() - attemptStartedAt < maxWallMs) {
           if (signal?.aborted) {
             throw signal.reason ?? new Error("aborted");
           }
@@ -1089,7 +1225,9 @@ export async function* executeWebGeminiDirect({
             buildPollAndExtractRunCode({
               pageId,
               baselineCount: setupRes.baselineCount ?? 0,
-              maxWaitMs: pollWindowMs
+              maxWaitMs: pollWindowMs,
+              streamChunkMs: streamChunks ? streamChunkMs : 0,
+              lastReportedLen: lastPartialLen
             }),
             { timeout: Math.min(58_000, pollWindowMs + 14_000), maxChars: 145_000, signal }
           );
@@ -1105,9 +1243,33 @@ export async function* executeWebGeminiDirect({
           if (pollRes?.done && pollRes.text) {
             finalBody = cleanExtractedGeminiBody(pollRes.text, setupRes.uploadedNames);
             finalUrl = pollRes.url || "";
+            extractMethod = String(pollRes.extractMethod || "dom-markdown");
             done = true;
             break;
           }
+          if (pollRes?.streaming && pollRes.partialText) {
+            const cleanedPartial = cleanExtractedGeminiBody(pollRes.partialText, setupRes.uploadedNames);
+            const curLen = cleanedPartial.length || Number(pollRes.partialLen || 0);
+            if (curLen > lastPartialLen) {
+              lastPartialLen = curLen;
+              stalledPartialRounds = 0;
+              lastProgressGrew = true;
+            }
+            const delta = emitSafeDelta(cleanedPartial);
+            if (delta) {
+              yield { kind: "delta", text: delta };
+              lastHeartbeatAt = Date.now();
+            } else if (Date.now() - lastHeartbeatAt >= 20_000) {
+              lastHeartbeatAt = Date.now();
+              const elapsedSec = Math.round((Date.now() - execStartedAt) / 1000);
+              yield {
+                kind: "progress",
+                text: `⏳ 网页版 ${actualLabel} 正在流式生成中（已用时 ${elapsedSec} 秒 · 已生成约 ${curLen} 字）…\n`
+              };
+            }
+            continue;
+          }
+          round += 1;
           if (pollRes?.streamError) {
             const errPartialLen = Number(pollRes?.partialLen || 0);
             if (pollRes.hasRetryButton && streamErrorRetries < streamRetryBudget) {
@@ -1246,14 +1408,26 @@ export async function* executeWebGeminiDirect({
             };
             return;
           }
+          if (pollRes?.partialText) {
+            const delta = emitSafeDelta(cleanExtractedGeminiBody(pollRes.partialText, setupRes.uploadedNames));
+            if (delta) {
+              yield { kind: "delta", text: delta };
+              lastHeartbeatAt = Date.now();
+            }
+          }
           if (round === totalRounds && !extendedStreaming && curPartialLen > 0 && lastProgressGrew && extraStreamingRounds > 0) {
             totalRounds += extraStreamingRounds;
             extendedStreaming = true;
           }
           const elapsedSec = Math.round((Date.now() - execStartedAt) / 1000);
+          const thoughtSnippet = String(pollRes?.thoughtPreview || "").trim();
+          const thoughtNote = thoughtSnippet && thoughtSnippet !== lastThoughtReported
+            ? `（${thoughtSnippet.slice(0, 48)}）`
+            : "";
+          if (thoughtSnippet) lastThoughtReported = thoughtSnippet;
           const statusDetail = curPartialLen > 0
             ? `已生成约 ${curPartialLen} 字${stalledPartialRounds > 0 ? `（停滞 ${stalledPartialRounds} 轮）` : ""}`
-            : (pollRes?.thinkingActive ? "深度思考推演中" : "正在生成中");
+            : (pollRes?.thinkingActive ? `深度思考推演中${thoughtNote}` : `正在生成中${thoughtNote}`);
           yield {
             kind: "progress",
             text: `⏳ 网页版 ${actualLabel} 仍在运行（第 ${round}/${totalRounds} 轮 · 已用时 ${elapsedSec} 秒 · ${statusDetail}）…\n`
@@ -1356,6 +1530,10 @@ export async function* executeWebGeminiDirect({
     const verdict = !isRefusal && (roleId === "review" || /\bVERDICT\s*[:：]/i.test(finalBody))
       ? extractReviewVerdict(finalBody)
       : "UNKNOWN";
+    const qualityReport = evaluateOutputQuality(finalBody, {
+      role: roleId,
+      includedFiles: packResult?.stats?.includedFiles || packResult?.stats?.includedTopFiles || []
+    });
     const savedUrl = finalKeepHistory ? (finalUrl || finalContinueUrl) : "";
     const resultFile = archiveWebGeminiResult({
       resultFile: packResult?.resultFile || "",
@@ -1374,16 +1552,21 @@ export async function* executeWebGeminiDirect({
       url: savedUrl,
       elapsedSec,
       packStats: packResult?.stats || null,
-      channel
+      channel,
+      extractMethod,
+      qualityReport
     });
     const latestUpdated = Boolean(resultFile && !isRefusal);
     const latestIndexFile = latestUpdated ? resolveLatestIndexPath(cwd) : "";
+    const qualityHint = qualityReport.status === "INCOMPLETE"
+      ? ` · ⚠️ 门禁提醒：${qualityReport.warnings.join("；")}`
+      : (qualityReport.status === "WARN" ? ` · 门禁提醒：${qualityReport.warnings[0]}` : "");
 
     yield {
       kind: "progress",
       text: isRefusal
         ? `⚠️ ${channel === "desktop" ? "桌面端" : "网页版"} ${actualLabel} 返回了疑似短时罐头拒答（耗时 ${elapsedSec} 秒），已跳过覆盖最新方案索引。\n`
-        : `✅ ${channel === "desktop" ? "桌面端" : "网页版"} ${actualLabel} 已完成输出（共 ${finalBody.length} 字 · 耗时 ${elapsedSec} 秒${verdict !== "UNKNOWN" ? ` · 判定 ${verdict}` : ""}）${resultFile ? "，已自动归档至本地" : ""}。\n`
+        : `✅ ${channel === "desktop" ? "桌面端" : "网页版"} ${actualLabel} 已完成输出（共 ${finalBody.length} 字 · 耗时 ${elapsedSec} 秒${verdict !== "UNKNOWN" ? ` · 判定 ${verdict}` : ""}${extractMethod === "native-copy" ? " · 官方原生 Markdown" : ""}${qualityHint}）${resultFile ? "，已自动归档至本地" : ""}。\n`
     };
 
     yield {
@@ -1391,6 +1574,9 @@ export async function* executeWebGeminiDirect({
       body: finalBody,
       role: roleId,
       verdict,
+      qualityReport,
+      extractMethod,
+      streamedChars: streamedEmitted.length,
       isRefusal,
       latestUpdated,
       actualLabel,

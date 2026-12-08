@@ -1102,7 +1102,7 @@ test("/web alias, role presets, shorthand ch, space toggles, latest, continue, a
 
     const httpGet = await fetch(`http://127.0.0.1:${port}/api/dsh-go-effort/outsource?sessionId=s-cmd`);
     const httpJson = await httpGet.json();
-    assert.equal(httpJson.version, "0.7.0");
+    assert.equal(httpJson.version, "0.8.0");
     assert.equal(httpJson.roles.length, 4);
     assert.equal(httpJson.latest.lastChatUrl, "https://gemini.google.com/app/demo777");
   } finally {
@@ -1114,10 +1114,10 @@ test("/web alias, role presets, shorthand ch, space toggles, latest, continue, a
 test("web-gemini-cli.mjs supports --help, --version, --dry-run --json, and --latest --json with compact stdout", () => {
   const cliPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "web-gemini-cli.mjs");
   const verOut = execFileSync(process.execPath, [cliPath, "--version"], { encoding: "utf8" }).trim();
-  assert.equal(verOut, "0.7.0");
+  assert.equal(verOut, "0.8.0");
 
   const helpOut = execFileSync(process.execPath, [cliPath, "--help"], { encoding: "utf8" });
-  assert.match(helpOut, /web-gemini-cli v0\.7\.0/);
+  assert.match(helpOut, /web-gemini-cli v0\.8\.0/);
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wg-cli-"));
   try {
@@ -3203,4 +3203,171 @@ test("apply() 不再越界注册 /title 或抢跑 auto-title 监听（彻底交�
   apply(ctx, { enabled: true, showQuotaInGroupName: false });
   assert.equal(registered.includes("title"), false, "不应越界注册 /title");
   assert.equal(subscribedEvents.includes("session/event"), false, "不应越界监听 session/event 抢跑 auto-title");
+});
+
+test("computeSafeStreamDelta 与 computeFinalStreamTail 绝不劈断未闭合代码块与表格，且无缝去重收尾", async () => {
+  const { computeSafeStreamDelta, computeFinalStreamTail } = await import("./web-gemini-runner.js");
+
+  const snap1 = "## 第一节\n这是一段已经写完的完整说明。\n\n```js\nfunction demo() {\n  return 1;";
+  const r1 = computeSafeStreamDelta("", snap1);
+  assert.ok(r1.delta.includes("这是一段已经写完的完整说明"), "已闭合段落应立刻流式推送");
+  assert.ok(!r1.delta.includes("function demo"), "未闭合代码块绝不能提前吐出");
+
+  const snap2 = `${snap1}\n}\n\`\`\`\n\n| 列A | 列B |\n|---|---|\n| 1 | 2 |`;
+  const r2 = computeSafeStreamDelta(r1.emitted, snap2);
+  assert.ok(r2.delta.includes("function demo()"), "闭合后的代码块应立即流式放出");
+  assert.ok(!r2.delta.includes("| 列A |"), "末尾未收尾的表格暂缓吐出");
+
+  const finalMd = `${snap2}\n\n## 总结\n全部完成。`;
+  const tail = computeFinalStreamTail(r2.emitted, finalMd);
+  assert.equal(r2.emitted + tail, finalMd, "最终拼接必须与完整成品完全一致、零重复零丢失");
+
+  // 即使原生复制版在前面加了链接或粗体修饰，按锚点收尾也不重复输出前文
+  const upgradedFinal = finalMd.replace("完整说明", "**完整说明**");
+  const tail2 = computeFinalStreamTail(r2.emitted, upgradedFinal);
+  assert.ok(tail2.includes("## 总结"), "应补齐后续未输出内容");
+  assert.ok(!tail2.includes("## 第一节"), "绝不重复打印已经流出的前文");
+});
+
+test("doesPickerLineMatchTarget 精准校验网页模式选择器中英文回读", async () => {
+  const { doesPickerLineMatchTarget } = await import("./web-gemini-runner.js");
+  assert.equal(doesPickerLineMatchTarget('- button "打开模式选择器，当前模式为“Carbon 高”" [ref=e5]', "carbon", "high"), true);
+  assert.equal(doesPickerLineMatchTarget('- button "打开模式选择器，当前模式为“Neon 中”" [ref=e5]', "carbon", "high"), false);
+  assert.equal(doesPickerLineMatchTarget('- button "打开模式选择器，当前模式为“Neon”" [ref=e5]', "neon", "low"), true);
+  assert.equal(doesPickerLineMatchTarget('- button "打开模式选择器，当前模式为“Neon 高”" [ref=e5]', "neon", "low"), false);
+  assert.equal(doesPickerLineMatchTarget('- button "打开模式选择器，当前模式为“自动”" [ref=e5]', "auto", "medium"), true);
+});
+
+test("evaluateOutputQuality 确定性质量门禁准确区分 PASS / WARN / INCOMPLETE / REFUSAL", async () => {
+  const { evaluateOutputQuality } = await import("./web-gemini-runner.js");
+  const passPlan = evaluateOutputQuality(
+    "## 1. 目标与范围\n重构核心引擎并提升流式体验。\n## 2. 涉及文件清单\n- `src/a.js`\n## 3. 核心改动设计\n按段流式输出并加入回读校验机制。\n## 4. 验收测试命令\n运行 `node --test` 验证全部回归项通过。",
+    { role: "plan", includedFiles: ["src/a.js"] }
+  );
+  assert.equal(passPlan.status, "PASS");
+
+  const brokenFence = evaluateOutputQuality("## 方案\n```python\ndef broken():\n  pass", { role: "plan" });
+  assert.equal(brokenFence.status, "INCOMPLETE");
+  assert.equal(brokenFence.unclosedFence, true);
+
+  const missingVerdict = evaluateOutputQuality("整体写得不错，但有几处建议改进，建议补充空值检查和错误处理分支以免线上崩溃，同时注意锁清理与异常重试。", { role: "review" });
+  assert.equal(missingVerdict.status, "WARN");
+  assert.ok(missingVerdict.missingSections.includes("VERDICT 明确判定"));
+
+  const refusal = evaluateOutputQuality("我是一个文本 AI，这超出了我的能力范围。", { role: "plan" });
+  assert.equal(refusal.status, "REFUSAL");
+});
+
+test("streamDirectWebGeminiTurn 支持真增量流式输出，先出 delta 再无缝补齐尾段与脚标", async () => {
+  const { streamDirectWebGeminiTurn } = await import("./outsource.js");
+  const chunks = [];
+  const fakeRunner = async function* () {
+    yield { kind: "progress", text: "🔌 正在连接…\n" };
+    yield { kind: "delta", text: "## 第一段\n这是先出来的正文。\n\n" };
+    yield { kind: "delta", text: "## 第二段\n这是第二段正文。\n\n" };
+    yield {
+      kind: "done",
+      body: "## 第一段\n这是先出来的正文。\n\n## 第二段\n这是第二段正文。\n\n## 收尾\n完成。",
+      role: "plan",
+      verdict: "UNKNOWN",
+      actualLabel: "4 Carbon 高",
+      channel: "web",
+      extractMethod: "native-copy",
+      qualityReport: { status: "PASS", warnings: [] },
+      elapsedSec: 12,
+      resultFile: "/tmp/demo_03.md"
+    };
+  };
+  const ticket = {
+    sessionId: "s-stream",
+    userText: "测试流式",
+    cwd: "/tmp",
+    consumed: { role: "plan", model: "carbon", thinking: "high" }
+  };
+  for await (const ch of streamDirectWebGeminiTurn(ticket, {}, { executeRunner: fakeRunner })) {
+    chunks.push(ch);
+  }
+  const textDeltas = chunks.filter((c) => c.type === "text-delta").map((c) => c.text).join("");
+  assert.equal(textDeltas.split("## 第一段").length - 1, 1, "第一段绝不能重复出现");
+  assert.equal(textDeltas.split("## 第二段").length - 1, 1, "第二段绝不能重复出现");
+  assert.ok(textDeltas.includes("## 收尾\n完成。"), "应补齐最后收尾段");
+  assert.ok(textDeltas.includes("官方原版 Markdown"), "脚标应展示原生 Markdown 抓取标记");
+});
+
+test("packProjectMaterials 关键词加权置顶核心文件、生成 L0 骨架且不泄露本机 /Users 路径", () => {
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "wg-skel-work-"));
+  const out = fs.mkdtempSync(path.join(os.tmpdir(), "wg-skel-out-"));
+  try {
+    fs.mkdirSync(path.join(work, "docs"), { recursive: true });
+    for (let i = 1; i <= 10; i++) {
+      fs.writeFileSync(path.join(work, "docs", `note_${i}.md`), `普通文档内容 ${i}\n`.repeat(30), "utf8");
+    }
+    fs.writeFileSync(path.join(work, "docs", "billing_engine.js"), "export function calcBilling() { return 42; }\n", "utf8");
+
+    const packed = packProjectMaterials({
+      targets: [work],
+      cwd: work,
+      title: "骨架加权测试",
+      promptHint: "重点排查 billing_engine 计费问题",
+      archiveRoot: out
+    });
+    assert.equal(packed.stats.hasSkeleton, true);
+    assert.equal(packed.stats.includedTopFiles[0], "docs/billing_engine.js", "命中提问关键词的文件应被自动顶到最前");
+    const bundleText = fs.readFileSync(packed.bundlePath, "utf8");
+    assert.match(bundleText, /## L0 项目文件全貌骨架/);
+    assert.doesNotMatch(bundleText, /\/Users\//, "材料包头部不应泄露本机绝对路径");
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
+    fs.rmSync(out, { recursive: true, force: true });
+  }
+});
+
+test("/web doctor 一键体检与 HTTP API 支持 transport 写入及双通道健康状态", async () => {
+  const store = createOutsourceStore({
+    probeFn: async (host, port) => ({ connected: true, host, port, checkedAt: Date.now() }),
+    desktopProbeFn: async () => ({ available: true, reason: "Gemini.app 正在运行", checkedAt: Date.now() })
+  });
+  const docRes = await handleWebGeminiCommand("doctor", "s-doc", store, () => {}, {
+    diagnoseFn: async () => ({
+      ok: true,
+      desktop: { available: true, title: "Gemini", reason: "就绪" },
+      web: { available: true, mcpUrl: "http://127.0.0.1:9010/mcp", latencyMs: 12, geminiTabCount: 1, reason: "正常" },
+      queue: { busy: false, cooldownRemainMs: 0 },
+      latest: null,
+      recommendations: ["双通道全部健康"]
+    })
+  });
+  assert.equal(docRes.kind, "success");
+  assert.match(docRes.text, /双通道健康体检/);
+  assert.match(docRes.text, /延迟 12ms/);
+
+  const server = http.createServer((req, res) => {
+    void handleOutsourceHttpRequest(req, res, store, () => {});
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  try {
+    const postRes = await fetch(`http://127.0.0.1:${port}/api/dsh-go-effort/outsource`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sessionId: "s-doc", enabled: true, transport: "web", role: "plan" })
+    });
+    const payload = await postRes.json();
+    assert.equal(payload.state.transport, "web");
+    assert.equal(payload.state.role, "plan");
+    assert.equal(payload.desktop.available, true);
+    assert.equal(payload.browser.connected, true);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("buildPollAndExtractRunCode 含原生复制捕获钩子、超链接、有序列表与表格转义逻辑", () => {
+  const code = buildPollAndExtractRunCode({ pageId: 7, baselineCount: 1, streamChunkMs: 3500 });
+  assert.match(code, /tryNativeCopyMarkdown/);
+  assert.match(code, /navigator\.clipboard/);
+  assert.match(code, /extractMethod/);
+  assert.match(code, /tag === "a"/);
+  assert.match(code, /tag === "ol"/);
+  assert.match(code, /replace\(\/\\\|\/g/);
 });

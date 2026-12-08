@@ -184,6 +184,125 @@ function isSnapshotHtmlFile(filePath, sizeBytes) {
  * - Large saved webpage `.html` snapshots are stripped of raw tags/scripts and deprioritized so they never
  *   bloat the bundle or choke Web Gemini search.
  */
+function extractPromptKeywords(promptHint) {
+  const raw = String(promptHint || "").trim();
+  if (!raw) return [];
+  const stopWords = new Set([
+    "项目", "当前", "这个", "代码", "文件", "一下", "帮我", "分析", "优化", "修改", "问题", "方案", "建议",
+    "请", "把", "的", "了", "和", "与", "以及", "关于", "针对", "进行", "需要", "可以", "如何", "怎么",
+    "this", "that", "with", "from", "have", "code", "file", "files", "project", "please", "make", "check"
+  ]);
+  const tokens = new Set();
+  for (const m of raw.matchAll(/[a-zA-Z][a-zA-Z0-9_-]{2,32}/g)) {
+    const t = m[0].toLowerCase();
+    if (!stopWords.has(t)) tokens.add(t);
+  }
+  for (const m of raw.matchAll(/[\u4e00-\u9fa5]{2,8}/g)) {
+    const seg = m[0];
+    if (!stopWords.has(seg) && seg.length <= 6) tokens.add(seg);
+    if (seg.length >= 4) {
+      for (let i = 0; i <= seg.length - 2; i += 2) {
+        const sub = seg.slice(i, i + 2);
+        if (!stopWords.has(sub)) tokens.add(sub);
+      }
+    }
+  }
+  return Array.from(tokens).slice(0, 24);
+}
+
+/**
+ * Deterministic zero-token quality gate for Gemini outputs.
+ * Checks refusal, unclosed markdown code fences, missing role contract sections, and severe truncation.
+ */
+export function evaluateOutputQuality(bodyText, { role = "none", includedFiles = [] } = {}) {
+  const text = String(bodyText ?? "").replace(/\r\n/g, "\n").trim();
+  const normRole = normalizeWebGeminiRole(role) || "none";
+  const warnings = [];
+  if (!text) {
+    return { status: "INCOMPLETE", charCount: 0, unclosedFence: false, missingSections: [], warnings: ["回复正文为空"] };
+  }
+  if (isGenericWebGeminiRefusal(text)) {
+    return { status: "REFUSAL", charCount: text.length, unclosedFence: false, missingSections: [], warnings: ["检测到疑似短时罐头拒答"] };
+  }
+
+  // Check balanced fenced code blocks
+  let openFenceLen = 0;
+  for (const line of text.split("\n")) {
+    const m = line.trim().match(/^(`{3,})/);
+    if (!m) continue;
+    if (openFenceLen === 0) {
+      openFenceLen = m[1].length;
+    } else if (m[1].length >= openFenceLen && line.trim() === "`".repeat(m[1].length)) {
+      openFenceLen = 0;
+    }
+  }
+  const unclosedFence = openFenceLen > 0;
+  if (unclosedFence) {
+    warnings.push("检测到未闭合的 Markdown 代码块围栏（疑似输出被截断）");
+  }
+
+  const missingSections = [];
+  if (normRole === "review") {
+    if (extractReviewVerdict(text) === "UNKNOWN") {
+      missingSections.push("VERDICT 明确判定");
+    }
+  } else if (normRole === "plan") {
+    const checks = [
+      ["目标与范围", /(目标|范围|定位)/],
+      ["涉及文件清单", /(文件清单|涉及文件|变更文件|改动文件)/],
+      ["核心改动设计", /(改动设计|核心设计|实现方案|架构设计|核心改动)/],
+      ["验收测试", /(验收|测试命令|验证方式|单测)/]
+    ];
+    for (const [label, re] of checks) {
+      if (!re.test(text)) missingSections.push(label);
+    }
+  } else if (normRole === "research") {
+    if (!/(结论|摘要|核心判断|总结)/.test(text)) {
+      missingSections.push("核心结论");
+    }
+  }
+  if (missingSections.length > 0) {
+    warnings.push(`缺少建议章节：${missingSections.join("、")}`);
+  }
+
+  if (normRole !== "none" && text.length < 120) {
+    warnings.push(`正文偏短（仅 ${text.length} 字），可能不够充分`);
+  }
+
+  // Optional lightweight file-path hallucination hint when bundle included files are known
+  let unverifiedPathCount = 0;
+  if (Array.isArray(includedFiles) && includedFiles.length > 0) {
+    const knownBases = new Set(includedFiles.map((f) => path.basename(String(f || "")).toLowerCase()));
+    const knownRels = new Set(includedFiles.map((f) => String(f || "").replace(/\\/g, "/").toLowerCase()));
+    const cited = new Set();
+    for (const m of text.matchAll(/`([a-zA-Z0-9_.\-/]+\.(?:js|mjs|cjs|ts|tsx|py|go|rs|java|kt|swift|dart|md|json|yml|yaml))`/g)) {
+      cited.add(m[1]);
+    }
+    if (cited.size >= 4) {
+      for (const p of cited) {
+        const low = p.replace(/^\.\//, "").toLowerCase();
+        const base = path.basename(low);
+        if (!knownRels.has(low) && !knownBases.has(base)) {
+          unverifiedPathCount += 1;
+        }
+      }
+      if (unverifiedPathCount >= 3 && unverifiedPathCount / cited.size > 0.5) {
+        warnings.push(`正文中引用了 ${unverifiedPathCount}/${cited.size} 个不在随附材料清单内的路径，请人工核实`);
+      }
+    }
+  }
+
+  const status = unclosedFence ? "INCOMPLETE" : (warnings.length > 0 ? "WARN" : "PASS");
+  return {
+    status,
+    charCount: text.length,
+    unclosedFence,
+    missingSections,
+    unverifiedPathCount,
+    warnings
+  };
+}
+
 export function packProjectMaterials({
   targets = [],
   cwd = "",
@@ -395,6 +514,7 @@ export function packProjectMaterials({
 
   const boostConnectivityPaths = CONNECTIVITY_HINT_RE.test(hintStr);
   const needsReferenceOriginals = REFERENCE_ASK_HINT_RE.test(hintStr);
+  const promptKeywords = extractPromptKeywords(hintStr);
 
   filteredCandidates.sort((a, b) => {
     const rank = (item) => {
@@ -444,6 +564,20 @@ export function packProjectMaterials({
         score = 7;
       } else {
         score = 8;
+      }
+
+      // Boost files whose relative path matches explicit keywords from the user prompt
+      if (promptKeywords.length > 0 && score < 9) {
+        let hits = 0;
+        for (const kw of promptKeywords) {
+          if (lower.includes(kw) || relPosix.includes(kw)) {
+            hits += 1;
+            if (hits >= 2) break;
+          }
+        }
+        if (hits > 0) {
+          score -= Math.min(2.2, hits * 1.1);
+        }
       }
 
       return { projectTier, score };
@@ -526,12 +660,30 @@ export function packProjectMaterials({
     }
 
     if (includedEntries.length > 0) {
+      const safeProjectLabel = cwd ? path.basename(cwd) : "(未指定)";
+      const skeletonLines = [];
+      if (truncatedFiles.length > 0 || filteredCandidates.length > 8) {
+        const shownTruncated = truncatedFiles.slice(0, 100);
+        skeletonLines.push(
+          "## L0 项目文件全貌骨架",
+          `- 已全文收录：${includedEntries.length} 个文件；因预算略过全文：${truncatedFiles.length} 个文件。`,
+          ...(shownTruncated.length > 0
+            ? [
+                "- 仅保留路径未附全文的文件（如需细看可在回答中点名）：",
+                ...shownTruncated.map((rel) => `  - \`${rel}\``),
+                ...(truncatedFiles.length > shownTruncated.length ? [`  - *（其余 ${truncatedFiles.length - shownTruncated.length} 个路径省略）*`] : [])
+              ]
+            : []),
+          ""
+        );
+      }
       const finalHeaderLines = [
         `# 项目脱敏参考材料包：${title}`,
-        `- 工作目录：\`${cwd || "(未指定)"}\``,
+        `- 项目标识：\`${safeProjectLabel}\``,
         `- 打包时间：${now.toLocaleString("zh-CN", { hour12: false })}`,
         `- 候选文件数：${filteredCandidates.length}（实际收录：${includedEntries.length}）`,
         "",
+        ...skeletonLines,
         "## 目录索引",
         ...includedEntries.map((e) => e.indexLine),
         ...(truncatedFiles.length > 0 ? [`- *（另有 ${truncatedFiles.length} 个低优先级文件因体积上限略过）*`] : []),
@@ -569,6 +721,8 @@ export function packProjectMaterials({
       includedDocxCount,
       includedHtmlSnapshotCount,
       includedTopFiles: includedFiles.slice(0, 6),
+      includedFiles,
+      hasSkeleton: truncatedFiles.length > 0 || filteredCandidates.length > 8,
       bundleChars,
       cappedForDesktop: Boolean(maxChars > 0 && truncatedFiles.length > 0),
       directCount: directFiles.length,
@@ -626,6 +780,7 @@ export function updateLatestIndex(cwd = "", entry = {}, archiveRoot = "") {
     url,
     actualLabel: String(entry.actualLabel || "").trim(),
     verdict: entry.verdict || "UNKNOWN",
+    qualityStatus: String(entry.qualityStatus || "PASS"),
     charCount: Number(entry.charCount || 0),
     preview: makeCleanPreview(entry.preview || entry.body || "", 300),
     sessionId: String(entry.sessionId || "").trim(),
@@ -1044,7 +1199,9 @@ export function archiveWebGeminiResult({
   url,
   elapsedSec,
   packStats,
-  channel = "web"
+  channel = "web",
+  extractMethod = "",
+  qualityReport = null
 }) {
   try {
     const isDesktopChannel = channel === "desktop";
@@ -1061,13 +1218,25 @@ export function archiveWebGeminiResult({
     const isRefusal = isGenericWebGeminiRefusal(body);
     const resolvedVerdict = isRefusal ? "UNKNOWN" : (verdict || (normRole === "review" ? extractReviewVerdict(body) : "UNKNOWN"));
     const roleInfo = getWebGeminiRoleInfo(normRole);
+    const quality = qualityReport || evaluateOutputQuality(body, {
+      role: normRole,
+      includedFiles: packStats?.includedFiles || packStats?.includedTopFiles || []
+    });
+    const qualityBadge = quality.status === "PASS"
+      ? "PASS（完整通过）"
+      : quality.status === "INCOMPLETE"
+        ? `INCOMPLETE（疑似截断：${quality.warnings.join("；")}）`
+        : quality.status === "REFUSAL"
+          ? "REFUSAL（疑似罐头拒答）"
+          : `WARN（${quality.warnings.join("；")}）`;
     const meta = [
       `# Gemini 网页免费池直通成品`,
       "",
       ...(normRole !== "none" ? [`- 工作流角色：${roleInfo.name}（${normRole}）`] : []),
       ...(isRefusal ? [`- 异常标记：疑似谷歌网页版短时罐头拒答（已保留此文件，未覆盖 LATEST.json）`] : []),
       ...(resolvedVerdict && resolvedVerdict !== "UNKNOWN" ? [`- 审稿判定：VERDICT: ${resolvedVerdict}`] : []),
-      `- 执行通道：${isDesktopChannel ? "官方桌面端 Gemini.app" : "专属浏览器网页版"}`,
+      `- 质量门禁：${qualityBadge}`,
+      `- 执行通道：${isDesktopChannel ? "官方桌面端 Gemini.app" : "专属浏览器网页版"}${extractMethod ? `（抓取方式：${extractMethod === "native-copy" ? "官方原生 Markdown 复制" : "高精度 DOM 解析"}）` : ""}`,
       `- ${isDesktopChannel ? "实际模型" : "实际网页模型"}：${actualModel || "未知"}`,
       ...(actualThinking ? [`- 思考强度：${actualThinking}`] : []),
       `- 谷歌联网搜索：${isDesktopChannel ? "桌面端无开关，由模型按需自动联网" : (webSearch ? "开启" : "关闭")}`,
@@ -1093,6 +1262,7 @@ export function archiveWebGeminiResult({
           url,
           actualLabel: actualModel || "",
           verdict: resolvedVerdict,
+          qualityStatus: quality.status,
           charCount: String(body || "").length,
           preview: body,
           sessionId,
