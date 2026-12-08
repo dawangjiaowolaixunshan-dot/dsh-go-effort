@@ -1,4 +1,5 @@
 import { CACHE_WARM_WINDOW_MS, readAgyPoolQuotaSummary } from "./quota.js";
+import { resolveSmartTurnDecision } from "./smart-router.js";
 
 const EFFORT_SEP = "@@";
 const PROVIDER_SEP = "__";
@@ -30,6 +31,7 @@ const EFFORT_LABELS_EN = {
 
 export const VALID_EFFORTS = new Set([
   "auto",
+  "smart",
   "none",
   "off",
   "minimal",
@@ -314,9 +316,17 @@ export function createEffortDirectAdapter(llm, rawListModels, cfg, runtimeState 
       if (typeof llm.stream !== "function") {
         throw new Error("[dsh-go-effort] ctx.llm.stream is unavailable");
       }
-      const effectiveEffort = runtimeState.effortOverride && runtimeState.effortOverride !== "auto"
-        ? runtimeState.effortOverride
-        : decoded.effort;
+      const quotaSummary = readAgyPoolQuotaSummary(cfg.agyPoolPath);
+      const decision = resolveSmartTurnDecision({
+        requestedEffort: decoded.effort,
+        effortOverride: runtimeState.effortOverride,
+        targetModel: decoded.sourceModel,
+        messages: options?.messages,
+        quotaSummary,
+        cacheTracker: runtimeState.cacheTracker
+      });
+      runtimeState.lastRouteDecision = decision;
+      const effectiveEffort = decision.effort;
       const forwarded = {
         ...options,
         provider: decoded.sourceProvider,
@@ -338,6 +348,10 @@ export function createEffortDirectAdapter(llm, rawListModels, cfg, runtimeState 
         toProvider: forwarded.provider,
         toModel: forwarded.model,
         reasoningEffort: forwarded.reasoningEffort,
+        routeTier: decision.tier,
+        routeReason: decision.reason,
+        cacheAffinityKept: decision.cacheAffinityKept,
+        recommendWebGemini: decision.recommendWebGemini,
         hotStreak: runtimeState.cacheTracker.hotStreak
       });
       yield* llm.stream(forwarded);

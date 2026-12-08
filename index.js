@@ -21,6 +21,11 @@ import {
   createEffortDirectAdapter
 } from "./src/effort/adapter.js";
 import {
+  evaluateQuotaPace,
+  extractTurnSignals,
+  resolveSmartTurnDecision
+} from "./src/effort/smart-router.js";
+import {
   collectMarkdownFiles,
   handleMdCommand
 } from "./src/commands/md-reader.js";
@@ -79,6 +84,9 @@ export {
   readAgyPoolQuotaSummary,
   formatQuotaMarkdown,
   createEffortDirectAdapter,
+  evaluateQuotaPace,
+  extractTurnSignals,
+  resolveSmartTurnDecision,
   collectMarkdownFiles,
   handleMdCommand
 };
@@ -411,7 +419,7 @@ export function apply(ctx, entryConfig = {}) {
             `- 自动压缩软窗口：\`${cfg.autoCompactWindow > 0 ? cfg.autoCompactWindow.toLocaleString("en-US") : "跟随上游"}\` tokens`,
             `- 缓存热窗口：${formatCacheWarmthStatus(runtimeState.cacheTracker)}`,
             `- 置顶模型：${cfg.pinModels.map((m) => `\`${m}\``).join("、")}`,
-            `- 当前 \`/effort\` 临时覆盖：\`${runtimeState.effortOverride}\``,
+            `- 当前 \`/effort\` 临时覆盖：\`${runtimeState.effortOverride}\`${runtimeState.lastRouteDecision ? `（最近路由：${runtimeState.lastRouteDecision.tier} · ${runtimeState.lastRouteDecision.reason}）` : ""}`,
             `- 双池切换状态：**${outsourceBadge}**（${outsourceState.onceOnly ? "仅本次" : "持续"} · ${outsourceState.keepHistory ? "留记录" : "临时"} · ${outsourceState.attachProject ? "附带项目" : "项目按需"} · BrowserOS neo ${browserProbe.connected ? "已连接" : "未连接"}）`,
             `- \`/md\` 可读目录：${cfg.mdRoots.map((r) => `\`${r}\``).join("、")}`,
             ``,
@@ -421,7 +429,7 @@ export function apply(ctx, entryConfig = {}) {
             `- 双池切模型：点顶部/底部模型胶囊，直接在「反重力池 / Gemini 网页免费池」间切换模型与思考强度`,
             `- 查额度：发 \`/quota\` 或 \`/go-status\``,
             `- 看文档：发 \`/md\` 列清单，发 \`/md 1\` 直接阅读`,
-            `- 切档位：发 \`/effort low|medium|high|xhigh|auto\``,
+            `- 切档位：发 \`/effort smart|low|medium|high|xhigh|auto\`（\`smart\` 开启配额速率+5分钟热缓存自适应档位）`,
             `- 答选择题：看到 \`[1][2][3][4]\` 列表时，手机端直接回复数字如 \`1\` 或 \`1 2\` 即可`
           ].join("\n")
         };
