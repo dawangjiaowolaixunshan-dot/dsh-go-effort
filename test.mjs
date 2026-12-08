@@ -3121,3 +3121,86 @@ test("packProjectMaterials 按 maxChars 裁剪低优先级参考法规目录以�
     fs.rmSync(out, { recursive: true, force: true });
   }
 });
+
+test("createRotatingLogger 超出上限时自动截断轮转，防止 runtime.log 爆盘", async () => {
+  const { createRotatingLogger } = await import("./src/common/logger.js");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dge-log-rotate-"));
+  const logFile = path.join(tmpDir, "runtime.log");
+  try {
+    fs.writeFileSync(logFile, "x".repeat(4096) + "\n", "utf8");
+    const log = createRotatingLogger(logFile, { maxBytes: 1024, keepBytes: 512 });
+    const st1 = fs.statSync(logFile);
+    assert.ok(st1.size < 1024, `expected rotated size < 1024, got ${st1.size}`);
+    assert.equal(fs.existsSync(`${logFile}.1`), true);
+    for (let i = 0; i < 40; i++) {
+      log(`entry-${i}`, { payload: "A".repeat(80) });
+    }
+    const st2 = fs.statSync(logFile);
+    assert.ok(st2.size < 1600, `expected bounded size after writes, got ${st2.size}`);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("readAgyPoolQuotaSummary 的 refreshKey 在 1 分钟倒计时推移时保持稳定，仅百分比或跨 15 分钟桶时刷新", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dge-quota-key-"));
+  const poolFile = path.join(tmpDir, "pool.json");
+  try {
+    const baseNow = Date.parse("2026-12-08T04:00:00.000Z");
+    const pool = {
+      activeAccountIds: { google: "acc-1" },
+      accounts: [{
+        id: "acc-1",
+        enabled: true,
+        quotas: {
+          google: {
+            remainingFraction: 0.78,
+            resetTime: "2026-12-08T04:55:00.000Z",
+            weeklyFraction: 0.77,
+            weeklyResetTime: "2026-12-12T23:30:00.000Z"
+          }
+        }
+      }]
+    };
+    fs.writeFileSync(poolFile, JSON.stringify(pool), "utf8");
+    const s1 = readAgyPoolQuotaSummary(poolFile, baseNow);
+    const s2 = readAgyPoolQuotaSummary(poolFile, baseNow + 60_000);
+    assert.notEqual(s1.compactTag, s2.compactTag);
+    assert.equal(s1.refreshKey, s2.refreshKey, "1 分钟推移不应触发适配器重载");
+
+    pool.accounts[0].quotas.google.remainingFraction = 0.75;
+    fs.writeFileSync(poolFile, JSON.stringify(pool), "utf8");
+    const s3 = readAgyPoolQuotaSummary(poolFile, baseNow + 60_000);
+    assert.notEqual(s2.refreshKey, s3.refreshKey, "剩余百分比变化必须触发刷新");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("apply() 不再越界注册 /title 或抢跑 auto-title 监听（彻底交还 dsh-finder-reveal 统一省流管理）", () => {
+  const registered = [];
+  const subscribedEvents = [];
+  const llm = {
+    listProviders: () => ["antigravity"],
+    listModels: async () => [],
+    registerAdapter: () => () => {}
+  };
+  const ctx = {
+    llm,
+    commands: {
+      register: (def) => {
+        registered.push(def.name);
+        return () => {};
+      },
+      list: () => []
+    },
+    on: (ev) => {
+      subscribedEvents.push(ev);
+      return () => {};
+    },
+    effect: () => {}
+  };
+  apply(ctx, { enabled: true, showQuotaInGroupName: false });
+  assert.equal(registered.includes("title"), false, "不应越界注册 /title");
+  assert.equal(subscribedEvents.includes("session/event"), false, "不应越界监听 session/event 抢跑 auto-title");
+});
