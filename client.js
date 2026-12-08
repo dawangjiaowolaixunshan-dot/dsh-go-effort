@@ -51,20 +51,24 @@ window.__ModuleLoader__.load({
 .dge-pill-btn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  height: 28px;
-  padding: 0 9px;
+  gap: 3px;
+  height: 26px;
+  max-width: 116px;
+  padding: 0 6px;
   border-radius: 999px;
   border: 1px solid rgba(127, 127, 127, 0.20);
   background: transparent;
   color: var(--dsw-alias-text-secondary, var(--text-secondary, #52525b));
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 500;
   line-height: 1;
   cursor: pointer;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   user-select: none;
+  flex-shrink: 1;
   transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
 }
 .dge-pill-btn:hover {
@@ -487,19 +491,19 @@ window.__ModuleLoader__.load({
     }
 
     function formatShortPillText(st, models, thinkingLevels, roles) {
-      if (!st?.enabled) return "反重力池";
+      if (!st?.enabled) return "网页池";
       const m = (models || FALLBACK_MODELS).find((x) => x.id === st.model) || FALLBACK_MODELS[1];
       const t = (thinkingLevels || FALLBACK_THINKING).find((x) => x.id === st.thinking) || FALLBACK_THINKING[1];
       const r = (roles || FALLBACK_ROLES).find((x) => x.id === st.role);
-      const head = r && r.id !== "none" ? `免费·${r.label}` : "免费池";
+      const head = r && r.id !== "none" ? `网页·${r.label}` : "网页";
       const parts = [head, m.shortName || m.name];
       if (m.id !== "auto") parts.push(t.label);
       if (st.transport === "desktop") parts.push("桌面");
       else if (st.transport === "web") parts.push("网页");
       if (st.webSearch) parts.push("联网");
-      if (st.attachProject) parts.push("带项目");
+      if (st.attachProject) parts.push("项目");
       if (st.continueChat) parts.push("续聊");
-      return parts.join(" · ");
+      return parts.join("·");
     }
 
     function createOutsourceComponents() {
@@ -891,8 +895,8 @@ window.__ModuleLoader__.load({
                 if (next) refresh(true);
               },
             },
-            renderSparkleIcon(h, 13),
-            h("span", null, label),
+            renderSparkleIcon(h, 12),
+            h("span", { style: { overflow: "hidden", textOverflow: "ellipsis" } }, label),
             h("span", { className: `dge-dot${connected ? " is-online" : ""}` }),
           ),
           h(DualPoolPopover, {
@@ -1108,8 +1112,8 @@ window.__ModuleLoader__.load({
             "aria-pressed": state.smartEnabled ? "true" : "false",
             onClick: toggleSmart,
           },
-          renderBoltIcon(h, 13),
-          h("span", null, "智能思考"),
+          renderBoltIcon(h, 12),
+          h("span", null, "智思"),
         );
       }
 
