@@ -3,15 +3,33 @@ import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
 import { spawn, execFileSync } from "node:child_process";
+import { getDefaultWebGeminiQueueStatus } from "./web-gemini-runner.js";
 
 export const HOST_OPS_API_PATH = "/api/dsh-go-effort/host-ops";
 export const HOST_RELOAD_STREAM_PATH = "/api/dsh-go-effort/host-reload-stream";
+export const DEFAULT_RESUME_QUEUE_PATH = path.join(os.homedir(), ".dsh", "cache", "host-ops-resume.json");
 
 const DEFAULT_APP_PATH = "/Applications/DeepSeek Harness.app";
 const DEFAULT_UPDATER_CACHE_DIR = path.join(os.homedir(), "Library", "Caches", "@deepseek-aidsh-desktop-updater");
 const DEFAULT_FEED_URL = "https://download.deepseek.com/dsh-desk/feeds/mac-arm64/";
 const DEFAULT_CHANNEL = "stable";
 const RESTART_COOLDOWN_MS = 15_000;
+const DEFAULT_DRAIN_POLL_MS = 3_000;
+const DEFAULT_DRAIN_QUIET_MS = 3_000;
+const DEFAULT_DRAIN_MAX_WAIT_MS = 30 * 60_000;
+const DEFAULT_RESUME_TTL_MS = 10 * 60_000;
+const DEFAULT_RESUME_BOOT_DELAY_MS = 6_000;
+const HOST_OPS_RESUME_SOURCE_KIND = "plugin:dsh-go-effort-resume";
+
+let dshCreateUserMessage = null;
+try {
+  const mod = await import("@deepseek-ai/dsh-llm");
+  if (typeof mod?.createUserMessage === "function") {
+    dshCreateUserMessage = mod.createUserMessage;
+  }
+} catch {
+  // Standalone test environment fallback
+}
 
 /**
  * Parse a semver-like version string such as "0.2.2-rc.5" or "0.2.3".
@@ -218,8 +236,22 @@ export async function fetchLatestOfficialUpdate({
   return { ok: false, error: lastError };
 }
 
-export function countActiveSessions(ctx, excludeSessionId = null) {
-  const ids = [];
+function isBusyStatusString(raw) {
+  const status = String(raw ?? "").toLowerCase();
+  return status === "running" || status === "streaming" || status === "busy" || status === "in_progress";
+}
+
+function extractSessionMeta(session, fallbackId = "") {
+  const sid = String(session?.id ?? session?.sessionId ?? session?.header?.id ?? fallbackId ?? "").trim();
+  const title = String(session?.title ?? session?.header?.title ?? "").trim().slice(0, 80);
+  const cwd = String(session?.cwd ?? session?.header?.cwd ?? "").trim();
+  return { sessionId: sid, title, cwd };
+}
+
+export function countActiveSessions(ctx, excludeSessionId = null, { includeWebGeminiQueue = true } = {}) {
+  const exclude = excludeSessionId ? String(excludeSessionId).trim() : "";
+  const map = new Map();
+
   try {
     const sessionsSvc = ctx?.get?.("sessions") ?? ctx?.sessions ?? null;
     let iterable = null;
@@ -235,20 +267,137 @@ export function countActiveSessions(ctx, excludeSessionId = null) {
     if (iterable) {
       for (const s of iterable) {
         if (!s) continue;
-        const sid = String(s.id ?? s.sessionId ?? s.header?.id ?? "").trim();
-        if (excludeSessionId && sid && sid === String(excludeSessionId).trim()) continue;
-        const status = String(s.status ?? s.state ?? s.runState ?? s.agent?.status ?? "").toLowerCase();
+        const meta = extractSessionMeta(s);
+        if (exclude && meta.sessionId && meta.sessionId === exclude) continue;
         const busy =
           Boolean(s.isRunning || s.running || s.busy || s.streaming || s.activeTurn || s.agent?.isRunning || s.agent?.running) ||
-          status === "running" ||
-          status === "streaming" ||
-          status === "busy" ||
-          status === "in_progress";
-        if (busy) ids.push(sid || "unknown");
+          isBusyStatusString(s.status ?? s.state ?? s.runState ?? s.agent?.status);
+        if (busy) {
+          const key = meta.sessionId || `unknown-${map.size + 1}`;
+          map.set(key, { ...meta, sessionId: key, source: "session" });
+        }
       }
     }
   } catch {}
-  return { count: ids.length, ids };
+
+  try {
+    const agentsSvc = ctx?.get?.("agents") ?? ctx?.agents ?? null;
+    if (agentsSvc && typeof agentsSvc.entries === "function") {
+      for (const [k, agent] of agentsSvc.entries()) {
+        const sid = String(k ?? agent?.sessionId ?? agent?.session?.id ?? "").trim();
+        if (!sid || (exclude && sid === exclude)) continue;
+        const busy = Boolean(agent?.isRunning || agent?.running) || isBusyStatusString(agent?.status);
+        if (busy && !map.has(sid)) {
+          const sess = ctx?.get?.("sessions")?.get?.(sid) ?? ctx?.sessions?.get?.(sid) ?? agent?.session ?? null;
+          const meta = extractSessionMeta(sess, sid);
+          map.set(sid, { ...meta, sessionId: sid, source: "agent" });
+        }
+      }
+    }
+  } catch {}
+
+  let webGeminiBusy = 0;
+  if (includeWebGeminiQueue) {
+    try {
+      const q = getDefaultWebGeminiQueueStatus();
+      if (q && (q.active || Number(q.queued || 0) > 0)) {
+        webGeminiBusy = (q.active ? 1 : 0) + Number(q.queued || 0);
+      }
+    } catch {}
+  }
+
+  const items = Array.from(map.values());
+  const ids = items.map((item) => item.sessionId);
+  return {
+    count: ids.length + (webGeminiBusy > 0 ? 1 : 0),
+    sessionCount: ids.length,
+    webGeminiBusy,
+    ids,
+    items
+  };
+}
+
+function buildAutoResumePrompt(item) {
+  const parts = [
+    "[电脑端 DSH 重启自动续跑] 刚才电脑端 DSH 执行了重启，本会话上一轮任务在重启时被中断。",
+    "请按以下要求安全无缝接续：",
+    "1. 先只读核对当前工作区已有文件改动、测试或落盘进度，跳过已完成且已生效的步骤，绝不重复执行已完成的写入或外部操作；",
+    "2. 接着完成原任务尚未完成的剩余步骤，并在完成后验证汇报；",
+    "3. 如果原任务停在等待用户确认/拍板或涉及高危操作，请直接向用户说明现状并请示，不要擅自执行。"
+  ];
+  if (item?.cwd) {
+    parts.push(`（原会话工作目录：${item.cwd}）`);
+  }
+  return parts.join("\n");
+}
+
+function buildResumeUserMessage(text, summary) {
+  if (typeof dshCreateUserMessage === "function") {
+    try {
+      return dshCreateUserMessage({
+        content: [{ type: "text", text }],
+        source: { kind: HOST_OPS_RESUME_SOURCE_KIND, form: "notice", summary }
+      });
+    } catch {}
+  }
+  return {
+    id: `host-ops-resume-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    role: "user",
+    content: [{ type: "text", text }],
+    source: { kind: HOST_OPS_RESUME_SOURCE_KIND, form: "notice", summary },
+    createdAt: Date.now()
+  };
+}
+
+async function resolveSessionAgent(ctx, sessionId) {
+  try {
+    const agents = ctx?.get?.("agents") ?? ctx?.agents ?? null;
+    const live = agents?.get?.(sessionId);
+    if (live && typeof live.followup === "function") return live;
+  } catch {}
+  try {
+    const ctrl = ctx?.get?.("sessionController") ?? ctx?.sessionController ?? null;
+    if (ctrl && typeof ctrl.resolveAgent === "function") {
+      const res = await ctrl.resolveAgent(sessionId);
+      const ag = res?.agent ?? res;
+      if (ag && typeof ag.followup === "function") return ag;
+    }
+  } catch {}
+  return null;
+}
+
+export function saveRestartResumeCheckpoint(filePath, payload) {
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, JSON.stringify(payload, null, 2) + "\n", "utf8");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function consumeRestartResumeCheckpoint(filePath, { currentBootId = "", now = Date.now() } = {}) {
+  try {
+    if (!filePath || !fs.existsSync(filePath)) return null;
+    const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    // 消费即删，确保至多执行一次，彻底杜绝重复循环续跑
+    try {
+      fs.unlinkSync(filePath);
+    } catch {}
+    if (!raw || typeof raw !== "object") return null;
+    if (currentBootId && raw.prevBootId && raw.prevBootId === currentBootId) return null;
+    if (typeof raw.expiresAt === "number" && now > raw.expiresAt) return null;
+    const sessions = Array.isArray(raw.sessions)
+      ? raw.sessions.filter((s) => s && typeof s.sessionId === "string" && s.sessionId && !s.sessionId.startsWith("unknown"))
+      : [];
+    if (sessions.length === 0) return null;
+    return { ...raw, sessions };
+  } catch {
+    try {
+      if (filePath && fs.existsSync(filePath)) fs.unlinkSync(filePath);
+    } catch {}
+    return null;
+  }
 }
 
 function shellQuote(value) {
@@ -331,25 +480,292 @@ export function createHostOpsController({
   writeLog = () => {},
   appPath = DEFAULT_APP_PATH,
   cacheDir = null,
+  resumeQueuePath = DEFAULT_RESUME_QUEUE_PATH,
   spawnImpl = spawn,
   fetchImpl = globalThis.fetch,
-  nowFn = () => Date.now()
+  nowFn = () => Date.now(),
+  drainPollMs = DEFAULT_DRAIN_POLL_MS,
+  drainQuietMs = DEFAULT_DRAIN_QUIET_MS,
+  drainMaxWaitMs = DEFAULT_DRAIN_MAX_WAIT_MS,
+  resumeBootDelayMs = DEFAULT_RESUME_BOOT_DELAY_MS,
+  resumeTtlMs = DEFAULT_RESUME_TTL_MS,
+  includeWebGeminiQueue = true
 } = {}) {
   const bootId = crypto.randomBytes(6).toString("hex");
   const startedAtMs = nowFn();
   const reloadClients = new Map();
   let lastRestartTriggeredAt = 0;
   let lastUpdateCache = null;
+  let pendingRestart = null; // { requestedAt, excludeSessionId, maxWaitMs, quietSinceMs, timer, offEvent, lastActive }
+  let lastResumeReport = null;
+  let resumeBootTimer = null;
+  let disposed = false;
 
   function resolveCacheDir(appInfo) {
     if (cacheDir) return cacheDir;
     return path.join(os.homedir(), "Library", "Caches", appInfo.updaterCacheDirName || "@deepseek-aidsh-desktop-updater");
   }
 
+  function clearPendingRestartState() {
+    if (!pendingRestart) return;
+    if (pendingRestart.timer) clearInterval(pendingRestart.timer);
+    if (typeof pendingRestart.offEvent === "function") {
+      try {
+        pendingRestart.offEvent();
+      } catch {}
+    }
+    pendingRestart = null;
+  }
+
+  function getPendingRestartSnapshot(now = nowFn()) {
+    if (!pendingRestart) {
+      return {
+        active: false,
+        requestedAt: null,
+        waitedSec: 0,
+        remainingActiveCount: 0,
+        activeIds: [],
+        maxWaitSec: Math.floor(drainMaxWaitMs / 1000)
+      };
+    }
+    const active = countActiveSessions(ctx, pendingRestart.excludeSessionId, { includeWebGeminiQueue });
+    pendingRestart.lastActive = active;
+    return {
+      active: true,
+      requestedAt: new Date(pendingRestart.requestedAt).toISOString(),
+      waitedSec: Math.max(0, Math.floor((now - pendingRestart.requestedAt) / 1000)),
+      remainingActiveCount: active.count,
+      activeIds: active.ids,
+      maxWaitSec: Math.floor(pendingRestart.maxWaitMs / 1000)
+    };
+  }
+
+  function executeRestartNow({ force = false, excludeSessionId = null, dryRun = false, autoResume = true } = {}) {
+    const now = nowFn();
+    const activeSessions = countActiveSessions(ctx, excludeSessionId, { includeWebGeminiQueue });
+    let savedResumeCount = 0;
+
+    if (!dryRun && autoResume && activeSessions.items.length > 0 && resumeQueuePath) {
+      const checkpoint = {
+        version: 1,
+        prevBootId: bootId,
+        createdAt: now,
+        expiresAt: now + resumeTtlMs,
+        sessions: activeSessions.items.map((item) => ({
+          sessionId: item.sessionId,
+          title: item.title || "",
+          cwd: item.cwd || ""
+        }))
+      };
+      if (saveRestartResumeCheckpoint(resumeQueuePath, checkpoint)) {
+        savedResumeCount = checkpoint.sessions.length;
+        writeLog("host-ops: saved auto-resume checkpoint before restart", {
+          count: savedResumeCount,
+          ids: checkpoint.sessions.map((s) => s.sessionId)
+        });
+      }
+    }
+
+    const script = buildDetachedRestartScript({ appPath });
+    if (!dryRun) {
+      lastRestartTriggeredAt = now;
+      clearPendingRestartState();
+      const child = spawnImpl("/bin/sh", ["-c", script], {
+        detached: true,
+        stdio: "ignore",
+        env: { ...process.env }
+      });
+      child?.unref?.();
+    }
+    writeLog("host-ops: restart scheduled", {
+      force,
+      dryRun,
+      bootId,
+      activeCount: activeSessions.count,
+      savedResumeCount
+    });
+    const resumeHint = savedResumeCount > 0
+      ? `（已为 ${savedResumeCount} 个在途对话保存断点，重启醒来后将自动续跑）`
+      : "";
+    return {
+      ok: true,
+      action: "restart",
+      scheduled: true,
+      dryRun,
+      bootId,
+      savedResumeCount,
+      script: dryRun ? script : undefined,
+      message: `已安排电脑端安全重启${resumeHint}，连接会短暂断开约 10～20 秒，请稍候自动重连。`
+    };
+  }
+
+  function evaluateDrainTick() {
+    if (!pendingRestart || disposed) return;
+    const now = nowFn();
+    if (now - pendingRestart.requestedAt >= pendingRestart.maxWaitMs) {
+      writeLog("host-ops: pending drain restart timed out; cancelled without interrupting active tasks", {
+        waitedMs: now - pendingRestart.requestedAt
+      });
+      clearPendingRestartState();
+      return;
+    }
+
+    const active = countActiveSessions(ctx, pendingRestart.excludeSessionId, { includeWebGeminiQueue });
+    pendingRestart.lastActive = active;
+    if (active.count > 0) {
+      pendingRestart.quietSinceMs = null;
+      return;
+    }
+
+    if (pendingRestart.quietSinceMs === null) {
+      pendingRestart.quietSinceMs = now;
+      if (drainQuietMs > 0) return;
+    }
+
+    if (now - pendingRestart.quietSinceMs >= drainQuietMs) {
+      const exId = pendingRestart.excludeSessionId;
+      writeLog("host-ops: all active tasks drained cleanly; executing deferred restart");
+      executeRestartNow({ force: false, excludeSessionId: exId, dryRun: false, autoResume: false });
+    }
+  }
+
+  function scheduleDrainRestart({ excludeSessionId = null, maxWaitMs = drainMaxWaitMs } = {}) {
+    const now = nowFn();
+    const active = countActiveSessions(ctx, excludeSessionId, { includeWebGeminiQueue });
+    if (active.count === 0) {
+      return executeRestartNow({ force: false, excludeSessionId, dryRun: false, autoResume: false });
+    }
+    if (pendingRestart) {
+      return {
+        ok: true,
+        action: "restart",
+        queued: true,
+        alreadyQueued: true,
+        bootId,
+        activeSessions: active,
+        pendingRestart: getPendingRestartSnapshot(now),
+        message: `已在排队等待空闲后自动重启（当前剩余 ${active.count} 个在途任务，完成后将自动重启，可发 /dsh-host cancel 取消）。`
+      };
+    }
+
+    let offEvent = null;
+    if (typeof ctx?.on === "function") {
+      try {
+        offEvent = ctx.on("session/event", (_sid, event) => {
+          if (event?.type === "turn/end") {
+            evaluateDrainTick();
+          }
+        });
+      } catch {}
+    }
+
+    const timer = setInterval(() => evaluateDrainTick(), Math.max(50, drainPollMs));
+    timer.unref?.();
+
+    pendingRestart = {
+      requestedAt: now,
+      excludeSessionId,
+      maxWaitMs,
+      quietSinceMs: null,
+      timer,
+      offEvent,
+      lastActive: active
+    };
+    writeLog("host-ops: drain restart queued", {
+      activeCount: active.count,
+      activeIds: active.ids,
+      maxWaitMs
+    });
+    return {
+      ok: true,
+      action: "restart",
+      queued: true,
+      bootId,
+      activeSessions: active,
+      pendingRestart: getPendingRestartSnapshot(now),
+      message: `已开启「不打断排队重启」：当前有 ${active.count} 个在途任务，等全部自然收尾并稳定空闲后将自动重启（期间绝不中断任何任务，随时可发 /dsh-host cancel 取消）。`
+    };
+  }
+
+  function cancelPendingRestart() {
+    if (!pendingRestart) {
+      return {
+        ok: true,
+        action: "cancel-restart",
+        cancelled: false,
+        message: "当前没有正在排队的重启计划。"
+      };
+    }
+    clearPendingRestartState();
+    writeLog("host-ops: pending drain restart cancelled by user");
+    return {
+      ok: true,
+      action: "cancel-restart",
+      cancelled: true,
+      message: "已取消排队的自动重启计划，电脑端将继续保持运行。"
+    };
+  }
+
+  async function runPendingAutoResume() {
+    if (disposed || !resumeQueuePath) return null;
+    const payload = consumeRestartResumeCheckpoint(resumeQueuePath, {
+      currentBootId: bootId,
+      now: nowFn()
+    });
+    if (!payload) return null;
+
+    const resumed = [];
+    const skipped = [];
+    for (const item of payload.sessions) {
+      if (disposed) break;
+      try {
+        const agent = await resolveSessionAgent(ctx, item.sessionId);
+        if (!agent || typeof agent.followup !== "function") {
+          skipped.push({ sessionId: item.sessionId, reason: "agent_unavailable" });
+          continue;
+        }
+        if (isBusyStatusString(agent.status) || agent.isRunning || agent.running) {
+          skipped.push({ sessionId: item.sessionId, reason: "already_running" });
+          continue;
+        }
+        const nextTurn = agent.inbox?.nextTurn;
+        if (Array.isArray(nextTurn) && nextTurn.some((m) => m?.source?.kind === HOST_OPS_RESUME_SOURCE_KIND)) {
+          skipped.push({ sessionId: item.sessionId, reason: "already_queued" });
+          continue;
+        }
+        const text = buildAutoResumePrompt(item);
+        const msg = buildResumeUserMessage(text, "host restart auto-resume");
+        await Promise.resolve(agent.followup(msg));
+        resumed.push({ sessionId: item.sessionId, title: item.title || "" });
+      } catch (err) {
+        skipped.push({ sessionId: item.sessionId, reason: String(err?.message || err) });
+      }
+    }
+
+    lastResumeReport = {
+      at: new Date(nowFn()).toISOString(),
+      prevBootId: payload.prevBootId || null,
+      resumedCount: resumed.length,
+      resumed,
+      skipped
+    };
+    writeLog("host-ops: post-restart auto-resume finished", lastResumeReport);
+    return lastResumeReport;
+  }
+
+  // 启动后自动检查是否有强重启前遗留的续跑断点
+  if (resumeQueuePath && resumeBootDelayMs >= 0) {
+    resumeBootTimer = setTimeout(() => {
+      resumeBootTimer = null;
+      void runPendingAutoResume();
+    }, resumeBootDelayMs);
+    resumeBootTimer.unref?.();
+  }
+
   async function getStatus({ checkUpdate = false, excludeSessionId = null } = {}) {
     const appInfo = readInstalledAppInfo(appPath);
     const pendingUpdate = readPendingUpdaterInfo(resolveCacheDir(appInfo), appInfo.currentVersion);
-    const activeSessions = countActiveSessions(ctx, excludeSessionId);
+    const activeSessions = countActiveSessions(ctx, excludeSessionId, { includeWebGeminiQueue });
 
     let updateResult = lastUpdateCache;
     if (checkUpdate || !updateResult) {
@@ -389,6 +805,8 @@ export function createHostOpsController({
       checkedAt: updateResult?.checkedAt ?? null,
       pendingUpdate,
       activeSessions,
+      pendingRestart: getPendingRestartSnapshot(now),
+      lastResumeReport,
       connectedUiClients: reloadClients.size,
       restarting: lastRestartTriggeredAt > 0 && now - lastRestartTriggeredAt < RESTART_COOLDOWN_MS
     };
@@ -413,12 +831,18 @@ export function createHostOpsController({
       notifiedClients: notified,
       message:
         notified > 0
-          ? `已向电脑端 ${notified} 个界面窗口发送刷新指令。`
-          : "已发送刷新信号（当前未检测到打开的电脑端前端窗口，若桌面版已最小化或未加载扩展界面可直接使用「重启电脑端」）。"
+          ? `已向电脑端 ${notified} 个界面窗口发送刷新指令（后台在途任务不受影响）。`
+          : "已发送刷新信号（当前未检测到打开的电脑端前端窗口，若桌面版已最小化或未加载扩展界面可直接使用「等任务完后重启」）。"
     };
   }
 
-  function triggerRestart({ force = false, excludeSessionId = null, dryRun = false } = {}) {
+  function triggerRestart({
+    force = false,
+    waitForIdle = false,
+    autoResume = true,
+    excludeSessionId = null,
+    dryRun = false
+  } = {}) {
     const appInfo = readInstalledAppInfo(appPath);
     if (!appInfo.installed) {
       return {
@@ -440,37 +864,22 @@ export function createHostOpsController({
       };
     }
 
-    const activeSessions = countActiveSessions(ctx, excludeSessionId);
+    if (waitForIdle && !force) {
+      return scheduleDrainRestart({ excludeSessionId });
+    }
+
+    const activeSessions = countActiveSessions(ctx, excludeSessionId, { includeWebGeminiQueue });
     if (activeSessions.count > 0 && !force) {
       return {
         ok: false,
         blocked: true,
         code: "ACTIVE_SESSIONS",
         activeSessions,
-        message: `检测到电脑端当前有 ${activeSessions.count} 个对话正在运行，已拦截重启以免中断任务；如确认要立刻重启，请选择「强制重启」。`
+        message: `检测到电脑端当前有 ${activeSessions.count} 个任务正在运行，已拦截立刻重启以免中断。推荐使用「等任务完后自动重启」（/dsh-host restart wait），或选择「强制重启并自动续跑」（/dsh-host restart force）。`
       };
     }
 
-    const script = buildDetachedRestartScript({ appPath });
-    if (!dryRun) {
-      lastRestartTriggeredAt = now;
-      const child = spawnImpl("/bin/sh", ["-c", script], {
-        detached: true,
-        stdio: "ignore",
-        env: { ...process.env }
-      });
-      child?.unref?.();
-    }
-    writeLog("host-ops: restart scheduled", { force, dryRun, bootId, activeCount: activeSessions.count });
-    return {
-      ok: true,
-      action: "restart",
-      scheduled: true,
-      dryRun,
-      bootId,
-      script: dryRun ? script : undefined,
-      message: "已安排电脑端安全重启，连接会短暂断开约 10～20 秒，请稍候自动重连。"
-    };
+    return executeRestartNow({ force, excludeSessionId, dryRun, autoResume });
   }
 
   function handleReloadStream(req, res) {
@@ -516,9 +925,18 @@ export function createHostOpsController({
           const result = triggerUiReload(String(body?.reason ?? "dsh-go"));
           return sendJson(res, 200, result);
         }
+        if (action === "cancel-restart" || action === "cancel") {
+          const result = cancelPendingRestart();
+          return sendJson(res, 200, result);
+        }
         if (action === "restart") {
+          const mode = String(body?.mode ?? "").trim().toLowerCase();
+          const waitForIdle = Boolean(body?.waitForIdle) || mode === "wait" || mode === "drain";
+          const autoResume = body?.autoResume !== false;
           const result = triggerRestart({
             force: Boolean(body?.force),
+            waitForIdle,
+            autoResume,
             excludeSessionId: body?.excludeSessionId ?? null
           });
           return sendJson(res, result.ok ? 200 : result.blocked ? 409 : 400, result);
@@ -542,9 +960,24 @@ export function createHostOpsController({
       const res = triggerUiReload("slash-command");
       return { kind: "success", text: res.message };
     }
+    if (sub === "cancel" || sub === "abort") {
+      const res = cancelPendingRestart();
+      return { kind: "success", text: res.message };
+    }
     if (sub === "restart" || sub === "reboot") {
+      if (parts.includes("cancel")) {
+        const res = cancelPendingRestart();
+        return { kind: "success", text: res.message };
+      }
       const force = parts.includes("force") || parts.includes("-f") || parts.includes("--force");
-      const res = triggerRestart({ force, excludeSessionId: sessionId });
+      const waitForIdle = parts.includes("wait") || parts.includes("drain") || parts.includes("idle") || parts.includes("auto");
+      const noResume = parts.includes("no-resume") || parts.includes("--no-resume");
+      const res = triggerRestart({
+        force,
+        waitForIdle,
+        autoResume: !noResume,
+        excludeSessionId: sessionId
+      });
       return { kind: res.ok ? "success" : "error", text: res.message };
     }
 
@@ -562,13 +995,29 @@ export function createHostOpsController({
           ? `已就绪（${st.pendingUpdate.version || st.pendingUpdate.fileName}，重启即可生效）`
           : "无待安装新包"
       }`,
-      `- 活跃对话：${st.activeSessions?.count || 0} 个 · 在线桌面窗口：${st.connectedUiClients} 个`,
-      `- 可用命令：\`/dsh-host status\`（查更新）、\`/dsh-host reload\`（刷新桌面界面）、\`/dsh-host restart\`（安全重启）`
+      `- 活跃任务：${st.activeSessions?.count || 0} 个 · 在线桌面窗口：${st.connectedUiClients} 个`
     ];
+    if (st.pendingRestart?.active) {
+      lines.push(
+        `- ⏳ 排队重启中：已等待 ${st.pendingRestart.waitedSec} 秒，剩余 ${st.pendingRestart.remainingActiveCount} 个任务（发 \`/dsh-host cancel\` 可取消）`
+      );
+    }
+    if (st.lastResumeReport?.resumedCount > 0) {
+      lines.push(`- 🔁 上次强重启自动续跑：已自动唤醒 ${st.lastResumeReport.resumedCount} 个会话`);
+    }
+    lines.push(
+      `- 可用命令：\`/dsh-host status\`（查状态）、\`/dsh-host reload\`（0打断刷界面）、\`/dsh-host restart wait\`（等任务完自动重启）、\`/dsh-host restart force\`（立刻重启并自动续跑）、\`/dsh-host cancel\`（取消排队）`
+    );
     return { kind: "success", text: lines.join("\n") };
   }
 
   function dispose() {
+    disposed = true;
+    clearPendingRestartState();
+    if (resumeBootTimer) {
+      clearTimeout(resumeBootTimer);
+      resumeBootTimer = null;
+    }
     for (const [res, keepAlive] of Array.from(reloadClients.entries())) {
       clearInterval(keepAlive);
       try {
@@ -583,6 +1032,9 @@ export function createHostOpsController({
     getStatus,
     triggerUiReload,
     triggerRestart,
+    cancelPendingRestart,
+    runPendingAutoResume,
+    evaluateDrainTick,
     handleReloadStream,
     handleHttpRequest,
     handleSlashCommand,

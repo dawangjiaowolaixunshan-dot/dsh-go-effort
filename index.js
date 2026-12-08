@@ -475,11 +475,11 @@ export function apply(ctx, entryConfig = {}) {
       registeredCmds.push("/compact");
     }
 
-    // Host maintenance slash command (/dsh-host status | reload | restart [force])
+    // Host maintenance slash command (/dsh-host status | reload | restart wait | restart force | cancel)
     safeRegister({
       name: "dsh-host",
-      description: "查看电脑端 DSH 版本与更新、刷新桌面界面或安全重启电脑端",
-      input: { hint: "[status | reload | restart | restart force]" },
+      description: "查看电脑端更新、0打断刷界面、等任务完后自动重启、强重启自动续跑或取消排队",
+      input: { hint: "[status | reload | restart wait | restart force | cancel]" },
       handler: (invocation) => hostOps.handleSlashCommand(invocation)
     });
     registeredCmds.push("/dsh-host");

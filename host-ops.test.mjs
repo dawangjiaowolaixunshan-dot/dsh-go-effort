@@ -137,3 +137,147 @@ test("createHostOpsController blocks restart when sessions active unless forced,
   controller.dispose();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
+test("drain restart waits for active sessions to finish plus quiet window, and supports cancellation", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-host-drain-"));
+  const fakeApp = path.join(tmpDir, "DeepSeek Harness.app");
+  fs.mkdirSync(path.join(fakeApp, "Contents", "Resources"), { recursive: true });
+  fs.writeFileSync(
+    path.join(fakeApp, "Contents", "Info.plist"),
+    `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>0.2.3</string></dict></plist>`
+  );
+
+  let now = 1_700_000_000_000;
+  const spawned = [];
+  const sessions = new Map([["s-1", { id: "s-1", status: "running", title: "重构任务" }]]);
+  const listeners = [];
+  const fakeCtx = {
+    sessions,
+    on: (ev, fn) => {
+      if (ev === "session/event") listeners.push(fn);
+      return () => {};
+    }
+  };
+
+  const controller = createHostOpsController({
+    ctx: fakeCtx,
+    appPath: fakeApp,
+    cacheDir: path.join(tmpDir, "cache"),
+    resumeQueuePath: path.join(tmpDir, "resume.json"),
+    nowFn: () => now,
+    drainPollMs: 60_000,
+    drainQuietMs: 3_000,
+    resumeBootDelayMs: -1,
+    includeWebGeminiQueue: false,
+    spawnImpl: (cmd, args) => {
+      spawned.push({ cmd, args });
+      return { unref() {} };
+    }
+  });
+
+  // 1) Queue drain restart while session is running
+  const queued = controller.triggerRestart({ waitForIdle: true });
+  assert.equal(queued.ok, true);
+  assert.equal(queued.queued, true);
+  assert.equal(spawned.length, 0);
+
+  // 2) Cancel works cleanly
+  const cancelled = controller.cancelPendingRestart();
+  assert.equal(cancelled.ok, true);
+  assert.equal(cancelled.cancelled, true);
+  const stAfterCancel = await controller.getStatus({ checkUpdate: false });
+  assert.equal(stAfterCancel.pendingRestart.active, false);
+
+  // 3) Re-queue via slash command `/dsh-host restart wait`
+  const cmdQueued = await controller.handleSlashCommand({ rawInput: "restart wait" });
+  assert.equal(cmdQueued.kind, "success");
+  assert.match(cmdQueued.text, /不打断排队重启/);
+  assert.equal(spawned.length, 0);
+
+  // 4) Session finishes -> starts quiet window (should NOT restart immediately)
+  sessions.get("s-1").status = "idle";
+  for (const fn of listeners) fn("s-1", { type: "turn/end" });
+  assert.equal(spawned.length, 0);
+
+  // 5) Advance past 3s quiet window -> executes restart cleanly
+  now += 3_500;
+  controller.evaluateDrainTick();
+  assert.equal(spawned.length, 1);
+  assert.equal(fs.existsSync(path.join(tmpDir, "resume.json")), false, "排空后重启无在途任务，不应写续跑断点");
+
+  controller.dispose();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("force restart writes checkpoint and new boot auto-resumes interrupted sessions exactly once", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-host-resume-"));
+  const fakeApp = path.join(tmpDir, "DeepSeek Harness.app");
+  fs.mkdirSync(path.join(fakeApp, "Contents", "Resources"), { recursive: true });
+  fs.writeFileSync(
+    path.join(fakeApp, "Contents", "Info.plist"),
+    `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>0.2.3</string></dict></plist>`
+  );
+  const resumeFile = path.join(tmpDir, "host-ops-resume.json");
+
+  let now = 1_700_000_000_000;
+  const oldCtx = {
+    sessions: new Map([
+      ["s-alpha", { id: "s-alpha", status: "running", title: "手机端重构", cwd: "/Users/test/proj" }],
+      ["s-caller", { id: "s-caller", status: "running", title: "当前命令窗" }]
+    ])
+  };
+  const oldController = createHostOpsController({
+    ctx: oldCtx,
+    appPath: fakeApp,
+    cacheDir: path.join(tmpDir, "cache"),
+    resumeQueuePath: resumeFile,
+    nowFn: () => now,
+    resumeBootDelayMs: -1,
+    includeWebGeminiQueue: false,
+    spawnImpl: () => ({ unref() {} })
+  });
+
+  const forced = oldController.triggerRestart({ force: true, autoResume: true, excludeSessionId: "s-caller" });
+  assert.equal(forced.ok, true);
+  assert.equal(forced.savedResumeCount, 1);
+  assert.equal(fs.existsSync(resumeFile), true);
+  oldController.dispose();
+
+  // Simulate new desktop process boot 15s later
+  now += 15_000;
+  const followups = [];
+  const newCtx = {
+    sessionController: {
+      resolveAgent: async (sid) => ({
+        agent: {
+          status: "idle",
+          followup: (msg) => followups.push({ sid, msg })
+        }
+      })
+    }
+  };
+  const newController = createHostOpsController({
+    ctx: newCtx,
+    appPath: fakeApp,
+    cacheDir: path.join(tmpDir, "cache"),
+    resumeQueuePath: resumeFile,
+    nowFn: () => now,
+    resumeBootDelayMs: -1,
+    includeWebGeminiQueue: false
+  });
+
+  const report = await newController.runPendingAutoResume();
+  assert.equal(report?.resumedCount, 1);
+  assert.equal(followups.length, 1);
+  assert.equal(followups[0].sid, "s-alpha");
+  assert.match(followups[0].msg.content[0].text, /重启自动续跑/);
+  assert.equal(fs.existsSync(resumeFile), false, "断点文件消费后必须立即删除，绝不重复续跑");
+
+  // Running again should be a no-op
+  const second = await newController.runPendingAutoResume();
+  assert.equal(second, null);
+  assert.equal(followups.length, 1);
+
+  newController.dispose();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
