@@ -3371,3 +3371,75 @@ test("buildPollAndExtractRunCode 含原生复制捕获钩子、超链接、有�
   assert.match(code, /tag === "ol"/);
   assert.match(code, /replace\(\/\\\|\/g/);
 });
+
+test("续聊原网页时若该链接已传过材料包则跳过重复全仓打包，且 Carbon 连续拒答可自动脱离老链接并降级 Hydrogen 兜底", async () => {
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "wg-cont-refusal-"));
+  try {
+    fs.writeFileSync(path.join(work, "app.js"), "export const v = 1;\n", "utf8");
+    const prevBundle = path.join(work, "01_prev.md");
+    fs.writeFileSync(prevBundle, "# prev", "utf8");
+    const prevResult = path.join(work, "03_prev.md");
+    fs.writeFileSync(prevResult, "# prev result", "utf8");
+    updateLatestIndex(work, {
+      role: "none",
+      title: "历史对话",
+      resultFile: prevResult,
+      bundleFile: prevBundle,
+      url: "https://gemini.google.com/app/oldchat999",
+      actualLabel: "Carbon 高",
+      charCount: 100
+    });
+
+    const submittedScripts = [];
+    let pollCalls = 0;
+    const fakeClientFactory = () => ({
+      async initialize() {},
+      async callTool() { return {}; },
+      async runScript(code) {
+        if (code.includes("browser.open")) {
+          submittedScripts.push(code);
+          const isH = code.includes('"model":"hydrogen"');
+          return {
+            ok: true,
+            pageId: 100 + submittedScripts.length,
+            baselineCount: 0,
+            actualPickerLine: isH ? '- button "打开模式选择器，当前模式为“Hydrogen 高”"' : '- button "打开模式选择器，当前模式为“Carbon 高”"',
+            modelVerified: true,
+            uploadedNames: [],
+            notes: []
+          };
+        }
+        if (code.includes("page.close()")) return { ok: true, closed: true };
+        pollCalls += 1;
+        if (pollCalls <= 2) {
+          return { ok: true, done: true, pageId: 100 + pollCalls, url: "https://gemini.google.com/app/oldchat999", text: "我只会生成文本，你提出的问题超出了我的程序逻辑范畴。" };
+        }
+        return { ok: true, done: true, pageId: 103, url: "", text: "## 降级兜底成功\n这是 4 Hydrogen 高思考正常输出的完整技术分析，内容翔实无拒答。" };
+      }
+    });
+
+    const events = [];
+    for await (const ev of executeWebGeminiDirect({
+      promptText: "继续排查这个问题",
+      cwd: work,
+      state: { enabled: true, role: "none", model: "carbon", thinking: "high", attachProject: true, keepHistory: true, continueChat: true, lastChatUrl: "https://gemini.google.com/app/oldchat999" },
+      transport: "auto",
+      bypassQueue: true,
+      refusalRetryDelayMs: 5,
+      clientFactory: fakeClientFactory
+    })) {
+      events.push(ev);
+    }
+
+    const progText = events.filter((e) => e.kind === "progress").map((e) => e.text).join("");
+    assert.match(progText, /跳过重复全仓打包/, "续聊同一链接且已传过材料包时应跳过重复全仓打包");
+    assert.match(progText, /脱离老对话/, "续聊遇到拒答时应提示脱离老对话重试");
+    assert.match(progText, /4 Hydrogen/, "连续拒答时应自动降级 Hydrogen 兜底");
+    assert.equal(submittedScripts.length, 3, "应经历：老链接首试 -> 新对话重试 -> Hydrogen 兜底");
+    const doneEv = events.find((e) => e.kind === "done");
+    assert.ok(doneEv && !doneEv.isRefusal, "最终应由兜底档位成功返回有效分析");
+    assert.match(doneEv.body, /降级兜底成功/);
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+});

@@ -818,7 +818,24 @@ export async function* executeWebGeminiDirect({
     };
   } else {
     const attachDecision = shouldAttachProjectContext(promptText, state?.attachProject, cwd);
-    if (attachDecision.attach) {
+    const continueAlreadyHasBundle = Boolean(
+      resolvedContinueUrl &&
+      attachDecision.attach &&
+      attachDecision.reason !== "用户消息显式引用本地路径" &&
+      cwd &&
+      (() => {
+        const idx = readLatestIndex(cwd);
+        if (!idx) return false;
+        const recs = [idx.latest, idx.byRole?.plan, idx.byRole?.review, idx.byRole?.research, idx.byRole?.none].filter(Boolean);
+        return recs.some((r) => String(r.url || "").trim() === resolvedContinueUrl && Boolean(r.bundleFile));
+      })()
+    );
+    if (continueAlreadyHasBundle) {
+      yield {
+        kind: "progress",
+        text: "ℹ️ 当前为「续聊原网页」且该对话已上传过项目材料包，本次自动跳过重复全仓打包以防上下文过载触发拒答（如需重传请关掉续聊或显式 @文件）。\n"
+      };
+    } else if (attachDecision.attach) {
       yield {
         kind: "progress",
         text: `📦 ${attachDecision.reason}，正在本地脱敏打包源码与文档（自动跳过 .git / node_modules 与密钥文件）…\n`
@@ -1089,13 +1106,12 @@ export async function* executeWebGeminiDirect({
       return;
     }
 
-    // Step 3 & Step 4: Submit & poll (with bounded silent retry on fast boilerplate refusal inside same queue slot)
+    // Step 3 & Step 4: Submit & poll (with bounded silent retry on boilerplate refusal inside same queue slot)
     const retryBudget = Math.max(0, Number(maxRefusalRetries) || 0);
     const requestedModel = String(state?.model || "neon").toLowerCase();
     const hydrogenFallbackEligible =
       allowWebHydrogenFallback &&
       transportMode === "auto" &&
-      Boolean(fallbackReason) &&
       (requestedModel === "carbon" || requestedModel === "neon");
     let hydrogenActive = false;
     let loopMax = retryBudget;
@@ -1465,20 +1481,24 @@ export async function* executeWebGeminiDirect({
       }
 
       const attemptElapsedSec = Math.max(1, Math.round((Date.now() - attemptStartedAt) / 1000));
-      if (attempt < retryBudget && attemptElapsedSec <= 60 && isGenericWebGeminiRefusal(finalBody)) {
+      const refusalWindowSec = 300;
+      if (attempt < retryBudget && attemptElapsedSec <= refusalWindowSec && isGenericWebGeminiRefusal(finalBody)) {
         if (!attemptContinueUrl && pageId != null) {
           try {
             await client.runScript(buildClosePageRunCode(pageId), { timeout: 10_000, signal });
           } catch {}
         }
-        writeLog("web-gemini fast refusal detected, retrying once", {
+        writeLog("web-gemini refusal detected, retrying once in fresh chat", {
           attempt,
           attemptElapsedSec,
+          wasContinue: Boolean(attemptContinueUrl),
           bodyPreview: finalBody.slice(0, 80)
         });
         yield {
           kind: "progress",
-          text: "🔄 检测到网页端前置门卫误判返回罐头拒答，正在自动切换「纯文本分析护栏 + 关闭联网搜索」静默重试一次…\n"
+          text: attemptContinueUrl
+            ? `🔄 检测到原网页续聊返回罐头拒答（耗时 ${attemptElapsedSec} 秒），正在自动脱离老对话并新开干净对话 + 纯文本顾问护栏静默重试一次…\n`
+            : `🔄 检测到网页端返回罐头拒答（耗时 ${attemptElapsedSec} 秒），正在自动切换「新对话 + 纯文本分析护栏 + 关闭联网搜索」静默重试一次…\n`
         };
         await sleepWithAbort(refusalRetryDelayMs, signal);
         continue;
@@ -1488,7 +1508,7 @@ export async function* executeWebGeminiDirect({
         hydrogenFallbackEligible &&
         !hydrogenActive &&
         attempt === retryBudget &&
-        attemptElapsedSec <= 60 &&
+        attemptElapsedSec <= refusalWindowSec &&
         isGenericWebGeminiRefusal(finalBody)
       ) {
         if (!attemptContinueUrl && !attemptKeepHistory && pageId != null) {
@@ -1498,6 +1518,7 @@ export async function* executeWebGeminiDirect({
         }
         writeLog("web-gemini soft refusal on high-tier model, falling back to Hydrogen", {
           attempt,
+          attemptElapsedSec,
           requestedModel,
           bodyPreview: finalBody.slice(0, 80)
         });
