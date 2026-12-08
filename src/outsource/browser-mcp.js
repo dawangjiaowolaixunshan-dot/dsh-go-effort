@@ -1238,7 +1238,7 @@ export function buildPollAndExtractRunCode({
             ARG.streamChunkMs > 0 &&
             st.hasNewResponse &&
             curText.length > ARG.lastReportedLen + 20 &&
-            elapsed >= ARG.streamChunkMs
+            (elapsed >= ARG.streamChunkMs || curText.length > ARG.lastReportedLen + 120)
           ) {
             return pack({
               ok: true,

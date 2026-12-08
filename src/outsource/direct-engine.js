@@ -1268,7 +1268,7 @@ export async function* executeWebGeminiDirect({
             const thoughtText = String(pollRes.thoughtPreview || "").trim();
             const hasNewThought = Boolean(thoughtText && thoughtText !== lastThoughtReported);
             if (hasNewThought) lastThoughtReported = thoughtText;
-            if (hasNewThought || Date.now() - lastHeartbeatAt >= 12_000) {
+            if (hasNewThought || Date.now() - lastHeartbeatAt >= 6_000) {
               lastHeartbeatAt = Date.now();
               const elapsedSec = Math.round((Date.now() - execStartedAt) / 1000);
               yield {
