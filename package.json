@@ -2,8 +2,30 @@
   "name": "dsh-go-effort",
   "version": "0.8.0",
   "description": "DSH Go & Desktop enhancement plugin: direct thinking-effort model picker, zero-AGY direct Web Gemini router via BrowserOS neo MCP, /md reader, pinned models, /effort, /web-gemini and /go-status commands.",
+  "author": "dawangjiaowolaixunshan-dot",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dawangjiaowolaixunshan-dot/dsh-go-effort.git"
+  },
+  "homepage": "https://github.com/dawangjiaowolaixunshan-dot/dsh-go-effort#readme",
+  "bugs": {
+    "url": "https://github.com/dawangjiaowolaixunshan-dot/dsh-go-effort/issues"
+  },
   "type": "module",
   "main": "./index.js",
+  "files": [
+    "index.js",
+    "client.js",
+    "outsource.js",
+    "web-gemini-runner.js",
+    "web-gemini-cli.mjs",
+    "gemini-desktop-driver.js",
+    "host-ops.js",
+    "task-radar-bridge.mjs",
+    "cordis.patch.yml",
+    "src/",
+    "README.md"
+  ],
   "exports": {
     ".": {
       "import": "./index.js",

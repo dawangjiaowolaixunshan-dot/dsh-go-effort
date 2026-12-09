@@ -13,6 +13,6 @@
    - `/go-status`：一屏查看插件运行状态、展开档位数与快捷用法。
 
 ## 配置与维护
-- 配置文件：`/Users/leidai/.dsh/profiles/desktop/cordis.patch.yml` 中 `id: dsh-go-effort` 区块。
-- 运行日志：`/Users/leidai/Documents/dsh调优/dsh-go-effort/runtime.log`。
-- 单元测试：`node --test /Users/leidai/Documents/dsh调优/dsh-go-effort/test.mjs`。
+- 配置文件：`~/.dsh/profiles/desktop/cordis.patch.yml` 中 `id: dsh-go-effort` 区块。
+- 运行日志：`./runtime.log`（或插件安装目录下的 `runtime.log`）。
+- 单元测试：`npm test`。

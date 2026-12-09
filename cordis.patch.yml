@@ -16,6 +16,4 @@
         labelStyle: "zh"
         autoCompactWindow: 400000
         showQuotaInGroupName: true
-        mdRoots:
-          - "/Users/leidai/Documents/dsh调优"
-          - "/Users/leidai/Documents"
+        mdRoots: []
