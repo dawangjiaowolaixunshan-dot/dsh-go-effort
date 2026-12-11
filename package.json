@@ -1,7 +1,7 @@
 {
   "name": "dsh-go-effort",
-  "version": "0.8.0",
-  "description": "DSH Go & Desktop enhancement plugin: direct thinking-effort model picker, zero-AGY direct Web Gemini router via BrowserOS neo MCP, /md reader, pinned models, /effort, /web-gemini and /go-status commands.",
+  "version": "0.9.0",
+  "description": "DSH Desktop & DSH Go power-pack: composer dual-ring AI quota meter (5h outer / weekly inner + reset countdown popover), smart thinking-effort toggle & direct model picker, free Web Gemini dual-pool switcher, remote host maintenance (/dsh-host), and /md /quota /effort /go-status commands.",
   "author": "dawangjiaowolaixunshan-dot",
   "repository": {
     "type": "git",
@@ -24,8 +24,12 @@
     "task-radar-bridge.mjs",
     "cordis.patch.yml",
     "src/",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
+  "engines": {
+    "dsh": ">=0.2.2-rc.5"
+  },
   "exports": {
     ".": {
       "import": "./index.js",
@@ -72,7 +76,12 @@
     "dsh",
     "dsh-plugin",
     "deepseek-harness",
+    "quota",
+    "dual-ring",
     "reasoning-effort",
+    "smart-effort",
+    "web-gemini",
+    "host-ops",
     "dsh-go"
   ],
   "license": "MIT"

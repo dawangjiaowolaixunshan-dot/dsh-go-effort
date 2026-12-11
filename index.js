@@ -57,6 +57,7 @@ import {
 } from "./host-ops.js";
 
 export const EFFORT_MODE_API_PATH = "/api/dsh-go-effort/effort-mode";
+export const QUOTA_API_PATH = "/api/dsh-go-effort/quota";
 
 export {
   HOST_OPS_API_PATH,
@@ -64,6 +65,8 @@ export {
   createHostOpsController,
   installSmartEffortLlmStreamHook,
   handleEffortModeHttpRequest,
+  inferQuotaFamilyFromModel,
+  handleQuotaHttpRequest,
   OUTSOURCE_API_PATH,
   WEB_GEMINI_MODELS,
   WEB_GEMINI_THINKING_LEVELS,
@@ -96,10 +99,52 @@ export {
   handleMdCommand
 };
 
+export function checkDshConnectionRejection(connection, req) {
+  if (!connection) return 401;
+  if (typeof connection.requestRejection === "function") {
+    return connection.requestRejection(req);
+  }
+  if (typeof connection.admit === "function") {
+    const admission = connection.admit(req);
+    return admission && "rejection" in admission ? admission.rejection : undefined;
+  }
+  return 401;
+}
+
+export function guardDshRouteHandler(connection, handler) {
+  return (req, res) => {
+    const rejection = checkDshConnectionRejection(connection, req);
+    if (rejection !== undefined) {
+      res.writeHead(rejection, {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "no-store"
+      });
+      res.end(rejection === 401 ? "unauthorized" : "forbidden");
+      return;
+    }
+    return handler(req, res);
+  };
+}
+
+function hasDshConnectionGate(connection) {
+  return Boolean(
+    connection &&
+      (typeof connection.requestRejection === "function" || typeof connection.admit === "function")
+  );
+}
+
 export const name = "dsh-go-effort";
 export const inject = ["llm", "commands"];
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PLUGIN_VERSION = (() => {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, "package.json"), "utf8"));
+    return typeof pkg?.version === "string" && pkg.version.trim() ? pkg.version.trim() : "0.9.0";
+  } catch {
+    return "0.9.0";
+  }
+})();
 const RUNTIME_LOG_PATH = path.join(__dirname, "runtime.log");
 const writeLog = createRotatingLogger(RUNTIME_LOG_PATH);
 
@@ -200,6 +245,71 @@ function handleEffortModeHttpRequest(req, res, runtimeState, logFn = () => {}) {
       });
   }
   sendEffortJson(res, 405, { ok: false, error: "method not allowed" });
+  return Promise.resolve();
+}
+
+function inferQuotaFamilyFromModel(modelId) {
+  const s = String(modelId || "").trim().toLowerCase();
+  if (!s) return "";
+  if (/(claude|anthropic|sonnet|opus|haiku)/.test(s)) return "anthropic";
+  if (/(^gpt|\/gpt|openai|gpt-oss|o1-|o3-|o4-)/.test(s)) return "openai";
+  if (/(gemini|google|neon|carbon|hydrogen|argon|flash|pro)/.test(s)) return "google";
+  return "";
+}
+
+function handleQuotaHttpRequest(req, res, cfg, opts = {}) {
+  const method = String(req?.method || "GET").toUpperCase();
+  if (method !== "GET") {
+    sendEffortJson(res, 405, { ok: false, error: "method not allowed" });
+    return Promise.resolve();
+  }
+  const now = typeof opts.now === "number" ? opts.now : Date.now();
+  let sessionId = "";
+  let requestedFamily = "";
+  try {
+    const parsedUrl = new URL(req?.url || QUOTA_API_PATH, "http://127.0.0.1");
+    sessionId = String(parsedUrl.searchParams.get("sessionId") || "").trim();
+    requestedFamily = String(parsedUrl.searchParams.get("family") || "").trim().toLowerCase();
+  } catch {}
+
+  const summary = readAgyPoolQuotaSummary(cfg?.agyPoolPath, now);
+  if (!summary || !Array.isArray(summary.families) || summary.families.length === 0) {
+    sendEffortJson(res, 200, {
+      ok: true,
+      available: false,
+      accountCount: 0,
+      activeFamily: null,
+      activeModel: "",
+      primary: null,
+      active: null,
+      compactTag: "",
+      families: [],
+      updatedAt: new Date(now).toISOString()
+    });
+    return Promise.resolve();
+  }
+
+  let activeModel = "";
+  if (sessionId && typeof opts.resolveSessionModelFn === "function") {
+    try {
+      activeModel = String(opts.resolveSessionModelFn(sessionId) || "").trim();
+    } catch {}
+  }
+  const inferredFamily = requestedFamily || inferQuotaFamilyFromModel(activeModel);
+  const active = (inferredFamily && summary.families.find((f) => f.key === inferredFamily)) || summary.primary || summary.families[0];
+
+  sendEffortJson(res, 200, {
+    ok: true,
+    available: true,
+    accountCount: summary.accountCount,
+    activeFamily: active?.key || null,
+    activeModel,
+    primary: summary.primary,
+    active,
+    compactTag: summary.compactTag,
+    families: summary.families,
+    updatedAt: new Date(now).toISOString()
+  });
   return Promise.resolve();
 }
 
@@ -570,7 +680,7 @@ export function apply(ctx, entryConfig = {}) {
           kind: "success",
           text: [
             `### DSH Go 增强插件运行状态`,
-            `- 插件版本：\`0.8.0\`（LlmAdapter 基类：${runtimeState.llmAdapterLoaded ? "已继承原生基类" : "兼容模式"} · 网页免费池：真直通模式 / 0 消耗 AGY）`,
+            `- 插件版本：\`${PLUGIN_VERSION}\`（LlmAdapter 基类：${runtimeState.llmAdapterLoaded ? "已继承原生基类" : "兼容模式"} · 网页免费池：真直通模式 / 0 消耗 AGY）`,
             `- 直选分组：**${adapter.providerInfo().name}**（\`${cfg.providerId}\`），当前已展开 **${models.length}** 个思考档位项`,
             `- 源通道：${runtimeState.lastSourceProviders.map((p) => `\`${p}\``).join("、") || "（等待加载）"}`,
             `- 自动压缩软窗口：\`${cfg.autoCompactWindow > 0 ? cfg.autoCompactWindow.toLocaleString("en-US") : "跟随上游"}\` tokens`,
@@ -654,12 +764,17 @@ export function apply(ctx, entryConfig = {}) {
     writeLog("ctx.commands unavailable; slash commands skipped");
   }
 
-  // Mount HTTP routes for host-ops & outsource state on webServer
+  // Mount HTTP routes for host-ops, effort-mode, quota & outsource state on webServer (gated by DSH connection admission)
   if (typeof ctx.inject === "function") {
-    ctx.inject(["webServer"], (sub) => {
+    ctx.inject(["webServer", "connection"], (sub) => {
       const webServer = sub?.get?.("webServer") ?? sub?.webServer ?? null;
+      const connection = sub?.get?.("connection") ?? sub?.connection ?? null;
       if (!webServer || typeof webServer.register !== "function") {
         writeLog("outsource route: webServer unavailable");
+        return;
+      }
+      if (!hasDshConnectionGate(connection)) {
+        writeLog("HTTP routes skipped: connection admission service unavailable");
         return;
       }
       if (!globalThis.__DSH_GO_EFFORT_HOST_OPS_ROUTE__) {
@@ -667,14 +782,14 @@ export function apply(ctx, entryConfig = {}) {
         const disposeHostOps = webServer.register({
           kind: "exact",
           path: HOST_OPS_API_PATH,
-          handler: (req, res) => void hostOps.handleHttpRequest(req, res)
+          handler: guardDshRouteHandler(connection, (req, res) => void hostOps.handleHttpRequest(req, res))
         });
         const disposeHostReloadStream = webServer.register({
           kind: "exact",
           path: HOST_RELOAD_STREAM_PATH,
-          handler: (req, res) => hostOps.handleReloadStream(req, res)
+          handler: guardDshRouteHandler(connection, (req, res) => hostOps.handleReloadStream(req, res))
         });
-        writeLog("host-ops HTTP routes mounted", {
+        writeLog("host-ops HTTP routes mounted with DSH connection admission gate", {
           paths: [HOST_OPS_API_PATH, HOST_RELOAD_STREAM_PATH],
           port: webServer.port ?? null
         });
@@ -696,14 +811,47 @@ export function apply(ctx, entryConfig = {}) {
         const disposeEffortModeRoute = webServer.register({
           kind: "exact",
           path: EFFORT_MODE_API_PATH,
-          handler: (req, res) => void handleEffortModeHttpRequest(req, res, runtimeState, writeLog)
+          handler: guardDshRouteHandler(connection, (req, res) => void handleEffortModeHttpRequest(req, res, runtimeState, writeLog))
         });
-        writeLog("effort-mode HTTP route mounted", { path: EFFORT_MODE_API_PATH, port: webServer.port ?? null });
+        writeLog("effort-mode HTTP route mounted with DSH connection admission gate", { path: EFFORT_MODE_API_PATH, port: webServer.port ?? null });
         sub.effect?.(() => () => {
           globalThis.__DSH_GO_EFFORT_MODE_ROUTE__ = false;
           try {
             if (typeof disposeEffortModeRoute === "function") disposeEffortModeRoute();
             else disposeEffortModeRoute?.dispose?.();
+          } catch {}
+        });
+      }
+      if (!globalThis.__DSH_GO_EFFORT_QUOTA_ROUTE__) {
+        globalThis.__DSH_GO_EFFORT_QUOTA_ROUTE__ = true;
+        const disposeQuotaRoute = webServer.register({
+          kind: "exact",
+          path: QUOTA_API_PATH,
+          handler: guardDshRouteHandler(connection, (req, res) =>
+            void handleQuotaHttpRequest(req, res, cfg, {
+              resolveSessionModelFn: (sid) => {
+                if (!sid) return "";
+                try {
+                  const sess = ctx.get?.("sessions")?.get?.(sid) ?? ctx.sessions?.get?.(sid);
+                  const rawModel = sess?.model ?? sess?.header?.model ?? sess?.lastModel ?? "";
+                  if (typeof rawModel === "string") return rawModel;
+                  if (rawModel && typeof rawModel === "object") {
+                    return String(rawModel.id ?? rawModel.model ?? rawModel.name ?? "");
+                  }
+                  return "";
+                } catch {
+                  return "";
+                }
+              }
+            })
+          )
+        });
+        writeLog("quota HTTP route mounted with DSH connection admission gate", { path: QUOTA_API_PATH, port: webServer.port ?? null });
+        sub.effect?.(() => () => {
+          globalThis.__DSH_GO_EFFORT_QUOTA_ROUTE__ = false;
+          try {
+            if (typeof disposeQuotaRoute === "function") disposeQuotaRoute();
+            else disposeQuotaRoute?.dispose?.();
           } catch {}
         });
       }
@@ -715,7 +863,7 @@ export function apply(ctx, entryConfig = {}) {
       const disposeOutsourceRoute = webServer.register({
         kind: "exact",
         path: OUTSOURCE_API_PATH,
-        handler: (req, res) =>
+        handler: guardDshRouteHandler(connection, (req, res) =>
           void handleOutsourceHttpRequest(req, res, outsourceStore, writeLog, {
             resolveCwdFn: (sid) => {
               if (!sid) return "";
@@ -727,8 +875,9 @@ export function apply(ctx, entryConfig = {}) {
               }
             }
           })
+        )
       });
-      writeLog("outsource HTTP route mounted", { path: OUTSOURCE_API_PATH, port: webServer.port ?? null });
+      writeLog("outsource HTTP route mounted with DSH connection admission gate", { path: OUTSOURCE_API_PATH, port: webServer.port ?? null });
       sub.effect?.(() => () => {
         globalThis.__DSH_GO_EFFORT_OUTSOURCE_ROUTE__ = false;
         try {

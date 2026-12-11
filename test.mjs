@@ -12,6 +12,8 @@ process.env.DSH_GEMINI_TRANSPORT = "web";
 
 import {
   apply,
+  checkDshConnectionRejection,
+  guardDshRouteHandler,
   encodeEffortModelId,
   decodeEffortModelId,
   formatEffortLabel,
@@ -24,7 +26,10 @@ import {
   installOutsourcePreStepHook,
   installOutsourceLlmStreamHook,
   handleOutsourceHttpRequest,
-  handleWebGeminiCommand
+  handleWebGeminiCommand,
+  QUOTA_API_PATH,
+  inferQuotaFamilyFromModel,
+  handleQuotaHttpRequest
 } from "./index.js";
 import {
   packProjectMaterials,
@@ -586,11 +591,12 @@ test("client.js registers dual composer slots cleanly in module loader sandbox",
     }
   });
   const names = registeredSlots.map((s) => s.name);
-  assert.deepEqual(names, ["conversation.input.right", "conversation.input.right", "conversation.input.model.options"]);
-  assert.deepEqual(registeredSlots.map((s) => s.id), ["dge-smart-effort-pill", "dge-web-gemini-pill", "dge-web-gemini-option"]);
+  assert.deepEqual(names, ["conversation.input.right", "conversation.input.right", "conversation.input.right", "conversation.input.model.options"]);
+  assert.deepEqual(registeredSlots.map((s) => s.id), ["dge-quota-ring-badge", "dge-smart-effort-pill", "dge-web-gemini-pill", "dge-web-gemini-option"]);
 
-  // Render component functions in sandbox to verify v0.7.0 preset/continue/handover nodes construct cleanly
+  // Render component functions in sandbox to verify v0.9.0 quota dual ring + preset/continue/handover nodes construct cleanly
   const createEl = (type, props, ...children) => ({ type, props: props || {}, children });
+  let quotaComp = null;
   let pillComp = null;
   let optComp = null;
   const fakeDoc2 = {
@@ -632,6 +638,7 @@ test("client.js registers dual composer slots cleanly in module loader sandbox",
             slots: {
               inject(_slotName, fn) { return fn(); },
               register(meta, comp) {
+                if (meta.id === "dge-quota-ring-badge") quotaComp = comp;
                 if (meta.id === "dge-web-gemini-pill") pillComp = comp;
                 if (meta.id === "dge-web-gemini-option") optComp = comp;
                 return () => {};
@@ -643,8 +650,10 @@ test("client.js registers dual composer slots cleanly in module loader sandbox",
     }
   };
   vm.runInNewContext(clientCode, sandbox2, { filename: "client.js" });
+  assert.equal(typeof quotaComp, "function");
   assert.equal(typeof pillComp, "function");
   assert.equal(typeof optComp, "function");
+  assert.equal(quotaComp({ sessionId: "session-demo12345" }), null, "未拉取到配额前应静默隐藏不占位");
   const pillTree = pillComp({ sessionId: "session-demo12345" });
   const optTree = optComp({ sessionId: "session-demo12345" });
   assert.ok(pillTree && optTree);
@@ -3449,4 +3458,198 @@ test("续聊原网页时若该链接已传过材料包则跳过重复全仓打�
   } finally {
     fs.rmSync(work, { recursive: true, force: true });
   }
+});
+
+test("inferQuotaFamilyFromModel 与 handleQuotaHttpRequest 精准服务桌面端双环余量徽章", async () => {
+  assert.equal(inferQuotaFamilyFromModel("gemini-4-neon"), "google");
+  assert.equal(inferQuotaFamilyFromModel("claude-sonnet-4-6"), "anthropic");
+  assert.equal(inferQuotaFamilyFromModel("gpt-5.3-codex"), "openai");
+  assert.equal(inferQuotaFamilyFromModel("unknown-local-model"), "");
+
+  const makeMockRes = () => {
+    const out = { status: 0, headers: {}, body: "" };
+    return {
+      out,
+      writeHead(status, headers) {
+        out.status = status;
+        out.headers = headers || {};
+      },
+      end(chunk) {
+        out.body = String(chunk || "");
+      }
+    };
+  };
+
+  // 1) 无 pool.json 时平稳返回 available: false
+  const rEmpty = makeMockRes();
+  await handleQuotaHttpRequest(
+    { method: "GET", url: QUOTA_API_PATH },
+    rEmpty,
+    { agyPoolPath: "/tmp/non-existent-agy-pool-file-12345.json" }
+  );
+  assert.equal(rEmpty.out.status, 200);
+  const pEmpty = JSON.parse(rEmpty.out.body);
+  assert.equal(pEmpty.ok, true);
+  assert.equal(pEmpty.available, false);
+
+  // 2) 非 GET 请求拒绝返回 405
+  const r405 = makeMockRes();
+  await handleQuotaHttpRequest({ method: "POST", url: QUOTA_API_PATH }, r405, {});
+  assert.equal(r405.out.status, 405);
+
+  // 3) 真实多家族 pool.json + 按 session 模型智能匹配家族
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dge-quota-api-"));
+  const poolFile = path.join(tmpDir, "pool.json");
+  const now = Date.parse("2026-12-11T08:00:00Z");
+  try {
+    fs.writeFileSync(
+      poolFile,
+      JSON.stringify({
+        activeAccountIds: { google: "acc-1" },
+        accounts: [
+          {
+            id: "acc-1",
+            enabled: true,
+            quotas: {
+              google: {
+                remainingFraction: 0.87,
+                resetTime: "2026-12-11T09:30:00Z",
+                weeklyFraction: 0.38,
+                weeklyResetTime: "2026-12-13T00:00:00Z"
+              },
+              anthropic: {
+                remainingFraction: 0.18,
+                resetTime: "2026-12-11T10:00:00Z",
+                weeklyFraction: 0.65,
+                weeklyResetTime: "2026-12-16T00:00:00Z"
+              }
+            }
+          }
+        ]
+      }),
+      "utf8"
+    );
+
+    const rGoogle = makeMockRes();
+    await handleQuotaHttpRequest(
+      { method: "GET", url: `${QUOTA_API_PATH}?sessionId=s-1` },
+      rGoogle,
+      { agyPoolPath: poolFile },
+      { now, resolveSessionModelFn: () => "gemini-4-neon" }
+    );
+    assert.equal(rGoogle.out.status, 200);
+    const jGoogle = JSON.parse(rGoogle.out.body);
+    assert.equal(jGoogle.available, true);
+    assert.equal(jGoogle.activeFamily, "google");
+    assert.equal(jGoogle.active.fiveHour, 87);
+    assert.equal(jGoogle.active.weekly, 38);
+    assert.equal(jGoogle.families.length, 2);
+    assert.match(jGoogle.active.fiveHourReset, /1小时30分后重置/);
+
+    const rClaude = makeMockRes();
+    await handleQuotaHttpRequest(
+      { method: "GET", url: `${QUOTA_API_PATH}?sessionId=s-2` },
+      rClaude,
+      { agyPoolPath: poolFile },
+      { now, resolveSessionModelFn: () => "claude-sonnet-4-6" }
+    );
+    const jClaude = JSON.parse(rClaude.out.body);
+    assert.equal(jClaude.activeFamily, "anthropic");
+    assert.equal(jClaude.active.fiveHour, 18);
+    assert.equal(jClaude.active.weekly, 65);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 4) 校验 client.js 语法合法并正确挂载双环徽章插槽
+  const clientPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "client.js");
+  execFileSync(process.execPath, ["--check", clientPath], { stdio: "pipe" });
+  const clientCode = fs.readFileSync(clientPath, "utf8");
+  assert.match(clientCode, /id:\s*"dge-quota-ring-badge"/);
+  assert.match(clientCode, /\/api\/dsh-go-effort\/quota/);
+  assert.match(clientCode, /renderDualRingSvg/);
+});
+
+test("HTTP 路由强制通过 DSH connection 准入校验（requestRejection / admit）并拒绝无门禁裸奔", () => {
+  globalThis.__DSH_GO_EFFORT_HOST_OPS_ROUTE__ = false;
+  globalThis.__DSH_GO_EFFORT_MODE_ROUTE__ = false;
+  globalThis.__DSH_GO_EFFORT_QUOTA_ROUTE__ = false;
+  globalThis.__DSH_GO_EFFORT_OUTSOURCE_ROUTE__ = false;
+
+  const mounted = [];
+  const disposers = [];
+  let injectDeps = null;
+  let currentRejection = 401;
+
+  // 1) 缺少 connection 时不挂载路由
+  const unguarded = [];
+  apply({
+    llm: { listModels: () => [], registerAdapter: () => () => {} },
+    commands: { register: () => () => {} },
+    inject(deps, cb) {
+      cb({
+        webServer: { register: (r) => { unguarded.push(r); return () => {}; } },
+        effect: (fn) => { const d = fn(); if (typeof d === "function") disposers.push(d); }
+      });
+    },
+    effect: (fn) => { const d = fn(); if (typeof d === "function") disposers.push(d); }
+  });
+  assert.equal(unguarded.length, 0);
+
+  // 2) 同时注入 webServer 与 connection 后，5 条路由全部受 requestRejection 保护
+  apply({
+    llm: { listModels: () => [], registerAdapter: () => () => {} },
+    commands: { register: () => () => {} },
+    inject(deps, cb) {
+      injectDeps = deps;
+      cb({
+        webServer: { register: (r) => { mounted.push(r); return () => {}; } },
+        connection: { requestRejection: () => currentRejection },
+        effect: (fn) => { const d = fn(); if (typeof d === "function") disposers.push(d); }
+      });
+    },
+    effect: (fn) => { const d = fn(); if (typeof d === "function") disposers.push(d); }
+  });
+
+  assert.deepEqual(injectDeps, ["webServer", "connection"]);
+  assert.equal(mounted.length, 5);
+
+  for (const r of mounted) {
+    let status = 0;
+    let body = "";
+    r.handler(
+      { method: "GET", url: r.path, headers: {} },
+      {
+        writeHead(code) { status = code; },
+        end(chunk = "") { body += String(chunk); }
+      }
+    );
+    assert.equal(status, 401, `${r.path} 必须拒绝 401`);
+    assert.equal(body, "unauthorized");
+  }
+
+  currentRejection = 403;
+  let st403 = 0;
+  let body403 = "";
+  mounted[0].handler(
+    { method: "POST", url: mounted[0].path, headers: {} },
+    {
+      writeHead(code) { st403 = code; },
+      end(chunk = "") { body403 += String(chunk); }
+    }
+  );
+  assert.equal(st403, 403);
+  assert.equal(body403, "forbidden");
+
+  // 3) 兼容仅实现 admit 的宿主与正常放行
+  assert.equal(checkDshConnectionRejection({ admit: () => ({ rejection: 403 }) }, {}), 403);
+  assert.equal(checkDshConnectionRejection({ admit: () => ({ peer: {} }) }, {}), undefined);
+  let passed = false;
+  guardDshRouteHandler({ requestRejection: () => undefined }, () => { passed = true; })(
+    {},
+    { writeHead() {}, end() {} }
+  );
+  assert.equal(passed, true);
+
+  for (const d of disposers) d();
 });

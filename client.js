@@ -10,9 +10,11 @@ window.__ModuleLoader__.load({
 
     const API_PATH = "/api/dsh-go-effort/outsource";
     const EFFORT_API_PATH = "/api/dsh-go-effort/effort-mode";
+    const QUOTA_API_PATH = "/api/dsh-go-effort/quota";
     const STYLE_ID = "dsh-go-effort-outsource-style";
     const SYNC_EVENT = "dsh-go-effort:outsource-updated";
     const EFFORT_SYNC_EVENT = "dsh-go-effort:effort-updated";
+    const QUOTA_SYNC_EVENT = "dsh-go-effort:quota-updated";
 
     const FALLBACK_ROLES = [
       { id: "none", label: "自由", desc: "原样直聊" },
@@ -381,6 +383,152 @@ window.__ModuleLoader__.load({
   gap: 6px;
   font-size: 11.5px;
   opacity: 0.85;
+}
+.dge-quota-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 7px 0 5px;
+  border-radius: 999px;
+  border: 1px solid rgba(127, 127, 127, 0.20);
+  background: transparent;
+  color: var(--dsw-alias-text-secondary, var(--text-secondary, #52525b));
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+  font-size: 11.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+  flex-shrink: 0;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+.dge-quota-btn:hover {
+  background: var(--dsw-alias-bg-hover, rgba(127, 127, 127, 0.12));
+  color: var(--dsw-alias-text-primary, var(--text-primary, #18181b));
+}
+.dge-quota-btn.is-low {
+  border-color: rgba(255, 69, 58, 0.45);
+  background: rgba(255, 69, 58, 0.08);
+  color: #ef4444;
+}
+.dge-quota-pop {
+  width: 318px;
+}
+.dge-quota-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.dge-quota-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.dge-quota-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--dsw-alias-text-primary, inherit);
+}
+.dge-quota-acc-tag {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-secondary, rgba(127, 127, 127, 0.12));
+  color: var(--dsw-alias-text-secondary, inherit);
+}
+.dge-quota-fam {
+  padding: 9px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--dsw-alias-border-l1, rgba(127, 127, 127, 0.16));
+  background: var(--dsw-alias-bg-secondary, rgba(127, 127, 127, 0.05));
+  margin-bottom: 8px;
+}
+.dge-quota-fam.is-active {
+  border-color: rgba(48, 209, 88, 0.36);
+  background: rgba(48, 209, 88, 0.05);
+}
+.dge-quota-fam-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.dge-quota-fam-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--dsw-alias-text-primary, inherit);
+}
+.dge-quota-cur-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.14);
+  color: #059669;
+}
+.dge-quota-row {
+  margin-bottom: 7px;
+}
+.dge-quota-row:last-child {
+  margin-bottom: 0;
+}
+.dge-quota-row-meta {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+  font-size: 11.5px;
+}
+.dge-quota-row-label {
+  color: var(--dsw-alias-text-secondary, inherit);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dge-quota-row-pct {
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+.dge-quota-track {
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(127, 127, 127, 0.16);
+  overflow: hidden;
+}
+.dge-quota-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.22s ease;
+}
+.dge-quota-legend {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--dsw-alias-border-l1, rgba(127, 127, 127, 0.16));
+  font-size: 11px;
+  color: var(--dsw-alias-text-secondary, inherit);
+  opacity: 0.82;
+}
+.dge-quota-low-tip {
+  margin-top: 6px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: #ff453a;
 }
 `;
 
@@ -1117,7 +1265,343 @@ window.__ModuleLoader__.load({
         );
       }
 
-      return { SmartEffortComposerPill, WebGeminiComposerPill, WebGeminiModelOption };
+      function quotaToneColor(percent) {
+        if (typeof percent !== "number" || !Number.isFinite(percent)) return "#9ca3af";
+        // 与手机端 DSH Go 一致的 iPhone 电量三色阶：>50% 翡翠绿，21%-50% 暖琥珀黄，<=20% 珊瑚红
+        if (percent > 50) return "#30d158";
+        if (percent > 20) return "#f5a623";
+        return "#ff453a";
+      }
+
+      function renderDualRingSvg(h, fiveHour, weekly, size = 18) {
+        const has5h = typeof fiveHour === "number" && Number.isFinite(fiveHour);
+        const hasWk = typeof weekly === "number" && Number.isFinite(weekly);
+        if (!has5h && !hasWk) return null;
+        const outerPct = Math.max(0, Math.min(100, has5h ? fiveHour : weekly));
+        const innerPct = has5h && hasWk ? Math.max(0, Math.min(100, weekly)) : null;
+        const outerStroke = innerPct === null ? 2.4 : 2.15;
+        const outerR = 7.6;
+        const outerC = 2 * Math.PI * outerR;
+        const outerDash = (outerPct / 100) * outerC;
+        const innerR = 4.15;
+        const innerC = 2 * Math.PI * innerR;
+        const innerDash = innerPct === null ? 0 : (innerPct / 100) * innerC;
+        const trackColor = "rgba(127, 127, 127, 0.22)";
+
+        const children = [
+          h("circle", {
+            key: "ot",
+            cx: 10,
+            cy: 10,
+            r: outerR,
+            fill: "none",
+            stroke: trackColor,
+            strokeWidth: outerStroke,
+          }),
+        ];
+        if (outerPct > 0) {
+          children.push(
+            h("circle", {
+              key: "oa",
+              cx: 10,
+              cy: 10,
+              r: outerR,
+              fill: "none",
+              stroke: quotaToneColor(outerPct),
+              strokeWidth: outerStroke,
+              strokeLinecap: "round",
+              strokeDasharray: `${outerDash.toFixed(2)} ${outerC.toFixed(2)}`,
+              transform: "rotate(-90 10 10)",
+            }),
+          );
+        }
+        if (innerPct !== null) {
+          children.push(
+            h("circle", {
+              key: "it",
+              cx: 10,
+              cy: 10,
+              r: innerR,
+              fill: "none",
+              stroke: trackColor,
+              strokeWidth: 1.95,
+            }),
+          );
+          if (innerPct > 0) {
+            children.push(
+              h("circle", {
+                key: "ia",
+                cx: 10,
+                cy: 10,
+                r: innerR,
+                fill: "none",
+                stroke: quotaToneColor(innerPct),
+                strokeWidth: 1.95,
+                strokeLinecap: "round",
+                strokeDasharray: `${innerDash.toFixed(2)} ${innerC.toFixed(2)}`,
+                transform: "rotate(-90 10 10)",
+              }),
+            );
+          }
+        }
+
+        return h(
+          "svg",
+          {
+            width: size,
+            height: size,
+            viewBox: "0 0 20 20",
+            style: { flexShrink: 0, display: "block" },
+            "aria-hidden": "true",
+          },
+          ...children,
+        );
+      }
+
+      function computeQuotaPopoverPosition(anchorEl) {
+        const width = 318;
+        const estHeight = 320;
+        const margin = 10;
+        const vw = typeof window !== "undefined" ? window.innerWidth : 1200;
+        const vh = typeof window !== "undefined" ? window.innerHeight : 800;
+        if (!anchorEl || typeof anchorEl.getBoundingClientRect !== "function") {
+          return { left: Math.max(margin, vw - width - 24), bottom: 68 };
+        }
+        const rect = anchorEl.getBoundingClientRect();
+        let left = rect.right - width;
+        if (left < margin) left = Math.max(margin, rect.left);
+        if (left + width > vw - margin) left = Math.max(margin, vw - width - margin);
+        if (rect.top >= estHeight + 12 || rect.top >= vh - rect.bottom) {
+          return { left: Math.round(left), bottom: Math.round(vh - rect.top + 8) };
+        }
+        return { left: Math.round(left), top: Math.round(rect.bottom + 8) };
+      }
+
+      function QuotaDetailPopover({ open, anchorRef, data, loading, onClose, onRefresh }) {
+        const popRef = useRef(null);
+        const [pos, setPos] = useState(() => computeQuotaPopoverPosition(anchorRef?.current));
+
+        useEffect(() => {
+          if (!open) return;
+          setPos(computeQuotaPopoverPosition(anchorRef?.current));
+          const reposition = () => setPos(computeQuotaPopoverPosition(anchorRef?.current));
+          const onPointerDown = (e) => {
+            if (popRef.current && popRef.current.contains(e.target)) return;
+            if (anchorRef?.current && anchorRef.current.contains(e.target)) return;
+            onClose();
+          };
+          const onKeyDown = (e) => {
+            if (e.key === "Escape") onClose();
+          };
+          window.addEventListener("resize", reposition);
+          window.addEventListener("scroll", reposition, true);
+          document.addEventListener("pointerdown", onPointerDown, true);
+          document.addEventListener("keydown", onKeyDown, true);
+          return () => {
+            window.removeEventListener("resize", reposition);
+            window.removeEventListener("scroll", reposition, true);
+            document.removeEventListener("pointerdown", onPointerDown, true);
+            document.removeEventListener("keydown", onKeyDown, true);
+          };
+        }, [open, anchorRef, onClose]);
+
+        if (!open || !data?.available) return null;
+
+        const rawFamilies = Array.isArray(data.families) ? data.families : [];
+        const activeKey = data.activeFamily || data.active?.key || "";
+        const families = [...rawFamilies].sort((a, b) => {
+          if (a.key === activeKey && b.key !== activeKey) return -1;
+          if (b.key === activeKey && a.key !== activeKey) return 1;
+          return 0;
+        });
+
+        const active = data.active || families[0] || null;
+        const isLow = Boolean(
+          (typeof active?.fiveHour === "number" && active.fiveHour <= 20) ||
+            (typeof active?.weekly === "number" && active.weekly <= 20),
+        );
+
+        const renderBarRow = (key, label, percent, resetText) => {
+          if (typeof percent !== "number" || !Number.isFinite(percent)) return null;
+          const pct = Math.max(0, Math.min(100, Math.round(percent)));
+          const color = quotaToneColor(pct);
+          const metaLabel = resetText ? `${label} · ${resetText}` : label;
+          return h(
+            "div",
+            { key, className: "dge-quota-row" },
+            h(
+              "div",
+              { className: "dge-quota-row-meta" },
+              h("span", { className: "dge-quota-row-label", title: metaLabel }, metaLabel),
+              h("span", { className: "dge-quota-row-pct", style: { color } }, `${pct}%`),
+            ),
+            h(
+              "div",
+              { className: "dge-quota-track" },
+              h("div", { className: "dge-quota-fill", style: { width: `${pct}%`, background: color } }),
+            ),
+          );
+        };
+
+        const body = h(
+          "div",
+          {
+            ref: popRef,
+            className: "dge-popover dge-quota-pop",
+            style: pos,
+            role: "dialog",
+            "aria-label": "当前 AGY 剩余额度",
+          },
+          h(
+            "div",
+            { className: "dge-quota-head" },
+            h(
+              "div",
+              { className: "dge-quota-title-wrap" },
+              h("span", { className: "dge-quota-title" }, "当前 AGY 剩余额度"),
+              data.accountCount > 0 && h("span", { className: "dge-quota-acc-tag" }, `${data.accountCount} 个账号`),
+            ),
+            h(
+              "button",
+              {
+                type: "button",
+                className: `dge-refresh-btn${loading ? " is-spinning" : ""}`,
+                title: "重新读取最新余量",
+                onClick: () => onRefresh(),
+              },
+              renderRefreshIcon(h),
+            ),
+          ),
+          ...families.map((fam) => {
+            const isCur = fam.key === activeKey;
+            return h(
+              "div",
+              { key: fam.key, className: `dge-quota-fam${isCur ? " is-active" : ""}` },
+              h(
+                "div",
+                { className: "dge-quota-fam-head" },
+                h(
+                  "span",
+                  { className: "dge-quota-fam-name" },
+                  renderDualRingSvg(h, fam.fiveHour, fam.weekly, 15),
+                  h("span", null, fam.label || fam.key),
+                ),
+                isCur && h("span", { className: "dge-quota-cur-badge" }, "当前"),
+              ),
+              renderBarRow("5h", "外环 · 5 小时池", fam.fiveHour, fam.fiveHourReset),
+              renderBarRow("wk", "内环 · 周总额度", fam.weekly, fam.weeklyReset),
+            );
+          }),
+          h(
+            "div",
+            { className: "dge-quota-legend" },
+            h("span", null, "外环 = 5 小时短窗 · 内环 = 周总额度"),
+            h("span", null, "绿>50% · 黄21-50% · 红≤20%"),
+          ),
+          isLow &&
+            h(
+              "div",
+              { className: "dge-quota-low-tip" },
+              "当前池余量偏低，建议切换备用模型池或点右侧「网页池」省额度。",
+            ),
+        );
+
+        return createPortal && typeof document !== "undefined" && document.body ? createPortal(body, document.body) : body;
+      }
+
+      function QuotaRingComposerBadge(props) {
+        const sessionId = detectSessionId(props);
+        const [data, setData] = useState(null);
+        const [loading, setLoading] = useState(false);
+        const [open, setOpen] = useState(false);
+        const btnRef = useRef(null);
+
+        const fetchQuota = useCallback(async () => {
+          setLoading(true);
+          try {
+            const params = new URLSearchParams();
+            if (sessionId) params.set("sessionId", sessionId);
+            const qs = params.toString();
+            const res = await fetch(qs ? `${QUOTA_API_PATH}?${qs}` : QUOTA_API_PATH, {
+              method: "GET",
+              credentials: "same-origin",
+              cache: "no-store",
+            });
+            if (!res.ok) return;
+            const json = await res.json();
+            if (json && json.ok) {
+              setData(json);
+              try {
+                window.dispatchEvent(new CustomEvent(QUOTA_SYNC_EVENT, { detail: json }));
+              } catch {}
+            }
+          } catch {}
+          finally {
+            setLoading(false);
+          }
+        }, [sessionId]);
+
+        useEffect(() => {
+          fetchQuota();
+          const onFocus = () => fetchQuota();
+          const timer = window.setInterval(() => {
+            if (typeof document === "undefined" || document.visibilityState === "visible") {
+              fetchQuota();
+            }
+          }, 60_000);
+          window.addEventListener("focus", onFocus);
+          return () => {
+            window.clearInterval(timer);
+            window.removeEventListener("focus", onFocus);
+          };
+        }, [fetchQuota]);
+
+        const active = data?.active || data?.primary || null;
+        if (!data?.available || !active) return null;
+
+        const has5h = typeof active.fiveHour === "number" && Number.isFinite(active.fiveHour);
+        const hasWk = typeof active.weekly === "number" && Number.isFinite(active.weekly);
+        if (!has5h && !hasWk) return null;
+
+        const primaryPct = has5h ? active.fiveHour : active.weekly;
+        const isLow = (has5h && active.fiveHour <= 20) || (hasWk && active.weekly <= 20);
+        const tipParts = [];
+        if (has5h) tipParts.push(`外环 5小时池 ${active.fiveHour}%${active.fiveHourReset ? `（${active.fiveHourReset}）` : ""}`);
+        if (hasWk) tipParts.push(`内环 周总额度 ${active.weekly}%${active.weeklyReset ? `（${active.weeklyReset}）` : ""}`);
+        const tooltip = `${active.label || "AGY"} · ${tipParts.join(" · ")}｜点击查看各模型池详情`;
+
+        return h(
+          React.Fragment,
+          null,
+          h(
+            "button",
+            {
+              ref: btnRef,
+              type: "button",
+              className: `dge-quota-btn${isLow ? " is-low" : ""}`,
+              title: tooltip,
+              "aria-label": tooltip,
+              onClick: () => {
+                const next = !open;
+                setOpen(next);
+                if (next) fetchQuota();
+              },
+            },
+            renderDualRingSvg(h, active.fiveHour, active.weekly, 18),
+            h("span", null, `${primaryPct}%`),
+          ),
+          h(QuotaDetailPopover, {
+            open,
+            anchorRef: btnRef,
+            data,
+            loading,
+            onClose: () => setOpen(false),
+            onRefresh: fetchQuota,
+          }),
+        );
+      }
+
+      return { QuotaRingComposerBadge, SmartEffortComposerPill, WebGeminiComposerPill, WebGeminiModelOption };
     }
 
     function apply(ctx) {
@@ -1145,6 +1629,22 @@ window.__ModuleLoader__.load({
         }
 
         if (comps && ctx?.slots && typeof ctx.slots.inject === "function" && typeof ctx.slots.register === "function") {
+          try {
+            const offQuota = ctx.slots.inject("conversation.input.right", () =>
+              ctx.slots.register(
+                {
+                  name: "conversation.input.right",
+                  id: "dge-quota-ring-badge",
+                  order: 36,
+                },
+                comps.QuotaRingComposerBadge,
+              ),
+            );
+            if (typeof offQuota === "function") disposers.push(offQuota);
+          } catch (err) {
+            console.warn("[dsh-go-effort] failed to mount dge-quota-ring-badge slot:", err);
+          }
+
           try {
             const offSmart = ctx.slots.inject("conversation.input.right", () =>
               ctx.slots.register(
