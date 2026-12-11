@@ -1,36 +1,77 @@
 # dsh-go-effort
 
-> **DeepSeek Harness 桌面端 & DSH Go 手机端双端效率增强插件** — 内外双环 AI 余量实时显示、智能思考一键开关、思考强度直选、免费网页双子星双池切换与远程主机维护。
+> **DeepSeek Harness 桌面端 & DSH Go 手机端双端效率增强插件** — 内外双环 AI 余量实时监控、配额与热缓存双感知智能思考、免费 Gemini 桌面端/网页端 60 万字符零消耗直通引擎、电脑端远程维护与长文快捷阅读。
 
-## 核心功能 / Features
+---
 
-1. **输入框底栏「内外双环 AI 余量小徽章」+ 详情弹窗（桌面端 & 手机端双端联动）**
-   - **桌面端底栏原生同心双环**：紧贴输入框右侧功能区展示 18×18 高清双层进度环（**外环 = 5 小时短窗余量，内环 = 周总额度余量**）与等宽百分比数字；
-   - **iPhone 电量三色阶**：`> 50%` 翡翠绿 → `21%–50%` 暖琥珀黄 → `≤ 20%` 珊瑚红，任意池 `≤ 20%` 时外框自动轻红提醒；
-   - **点开看全家族详情弹窗**：一屏展示 Google (Gemini) / Anthropic (Claude) / OpenAI 各模型家族的 5 小时池与周总额度双进度条及**精确重置倒计时**，自动感应并置顶高亮当前会话所用模型池；
-   - **零额外轮询驱动手机端双环**：后端直接读取本机 `~/.dsh/agy-accounts/pool.json` 并将 5h/周余量与倒计时透传至模型分组标签，配合 DSH Go 手机端同步绘制同款内外双环。
+## 核心亮点一览
 
-2. **输入框右侧「智思」一键药丸开关 & ★ 思考强度直选**
-   - **一键智能思考（`/effort smart`）**：点击底栏 **「智思」** 开关，综合任务复杂度、上轮工具报错、**配额消耗速率**与 **5 分钟热缓存粘性保护（Cache-Affinity Guard）** 自动四级升降思考档位；
-   - **思考强度直选分组（`00-effort-direct`）**：自动展开本机通道下支持思考强度的模型档位（低 / 中 / 高 / 超高）并置顶主力模型（如 `gemini-4-neon`、`gemini-4-carbon`、`gemini-4-hydrogen`），补全目录中缺失的 `reasoning` 元数据。
+| 模块 | 解决的痛点 | 核心能力 |
+| :--- | :--- | :--- |
+| **内外双环 AI 余量徽章 + 倒计时弹窗** | 5 小时余量看着满，周池早就见底一用就撞墙 | 桌面端底栏原生 18×18 双层同心环（**外环 5 小时 / 内环周总额度**）+ 电量三色阶 + 点开看 Google/Anthropic/OpenAI 全家族双条与**精确重置倒计时**；零额外轮询透传驱动 **DSH Go 手机端同款双环** |
+| **「智思」一键药丸 + 热缓存四级路由** | 简单活烧高思考浪费额度、乱切档位击穿前缀缓存 | 底栏 `智思` 开关（`/effort smart`）综合任务复杂度、上轮工具报错、**配额消耗速率**与 **5 分钟前缀热缓存粘性保护** 自动升降档；附 `★ 思考强度直选` 置顶分组 |
+| **「网页池」600K 零消耗双通道直通** | 深度调研/长文档审稿太费主池周额度、网页版又爱闷机子或拒答 | **官方桌面端 Gemini.app 优先（支持 60 万字符同会话分批投喂）+ 专属浏览器 BrowserOS neo 自动备用**；内置 PDF/Office 零依赖正文提取、L0 项目骨架脱敏打包、**6 秒思考心跳与真增量流式**、罐头拒答识别重试、续聊原网页与防爆窗命令行托管 |
+| **电脑端 DSH 远程维护（`/dsh-host`）** | 人在外面用手机端想升级或重启电脑端，怕一重启把跑了一半的任务杀掉 | 远程检查更新、零打断软刷新界面、**不打断排队等空闲自动重启（`restart wait`）**、取消排队、以及**强制重启并断点自动续跑（`restart force`）**，与 DSH Go 手机端维护页原生联动 |
+| **双端实用斜杠工具集** | 手机端/桌面端查余量、看长文档、压缩上下文反复折腾 | 集成 `/quota`、`/go-status`、`/md`（原生排版+翻页+目录）、`/effort`、`/web`、`/dsh-host` 以及原生 `/compact` 缺失时的自动桥接 |
 
-3. **输入框右侧「网页池」一键切换胶囊（双池零消耗直通）**
-   - 在反重力额度池与 **Gemini 桌面端 / 网页免费池** 之间一键切换，支持规划 / 复核 / 调研 / 自由预设、模型与思考档位选择、续聊原网页、联网开关与按需附带项目材料；
-   - 配套 `/web`、`/web-gemini` 及 `/web doctor` 快捷指令。
+---
 
-4. **电脑端 DSH 远程维护（`/dsh-host`）**
-   - 配合手机端 DSH Go 或斜杠命令远程查看电脑端新版本更新、零打断软刷新界面、等活跃任务完成后排队安全重启、取消排队、以及强重启断点自动续跑。
+## 功能详解 / Features
 
-5. **实用快捷斜杠命令集合**
-   - `/quota`：一屏表格查看各模型家族 5 小时额度、周额度与重置倒计时；
-   - `/go-status`：一屏查看插件状态、热缓存窗口、双池状态与全部模型额度；
-   - `/md`：列出授权目录与当前工作区最近修改的 `.md` 文档，支持 `/md 1` 原生排版阅读、`/md 1 p2` 翻页、`/md toc 1` 看目录；
-   - `/effort <status|smart|auto|low|medium|high|xhigh|max>`：查看或切换智能思考/固定思考档位；
-   - `/compact`：当原生 `/compact` 未启用时自动桥接至 `/acompact` 或 `/acp`。
+### 1. 输入框底栏「内外双环 AI 余量小徽章」+ 详情弹窗（桌面端 & 手机端联动）
+- **一眼看穿双层真实额度**：桌面端输入框右侧原生绘制 18×18 高清同心双环——**外环 = 5 小时短窗余量，内环 = 周总额度余量**，旁附等宽百分比数字，彻底杜绝“5 小时显示 100% 实则周额度已耗尽”的误判；
+- **iPhone 电量三色阶提醒**：`> 50%` 翡翠绿 → `21%–50%` 暖琥珀黄 → `≤ 20%` 珊瑚红；任一池 `≤ 20%` 时外框自动轻红警示；
+- **全家族详情弹窗与重置倒计时**：点击小环即弹出全家族明细，一屏展示 Google (Gemini) / Anthropic (Claude) / OpenAI 各家族的 5 小时池与周池双进度条及**精确重置倒计时**，自动感应并置顶高亮当前会话所用模型池；
+- **零额外轮询驱动手机端双环**：后端直接读取本机 `~/.dsh/agy-accounts/pool.json`，将双池余量与倒计时透传至模型分组元数据，配合 **DSH Go 手机端** 无缝绘制同款双环与倒计时。
 
-## 安装方式 / Installation
+### 2. 底栏「智思」一键药丸开关 & ★ 思考强度直选
+- **配额速率 + 热缓存粘性双感知四级智能路由（`/effort smart`）**：
+  - 自动提取当前轮次任务复杂度信号与上轮工具/测试报错信号（上轮报错时自动升档排雷）；
+  - 实时评估 5 小时与周池消耗速率，在额度偏紧的纯分析回合主动提示切至免费网页双子星池；
+  - 内置 **5 分钟前缀热缓存粘性保护（Cache-Affinity Guard）**：处于热缓存窗口内且配额未告警时保持同档位不乱跳，避免击穿昂贵的前缀缓存；
+- **思考强度直选分组（`00-effort-direct`）**：自动展开本机通道下支持思考强度的模型档位（低 / 中 / 高 / 超高），置顶常用主力模型（默认 `gemini-4-neon`、`gemini-4-carbon`、`gemini-4-hydrogen`），并自动补全上游目录缺失的 `reasoning` 元数据。
 
-### 通过 npm 直接安装（推荐）
+### 3. 底栏「网页池」胶囊：官方桌面端 600K 优先 + 网页版防拒答流式直通引擎
+- **双通道自动接力（0 消耗反重力额度）**：
+  - 默认 `transport=auto`：**优先调用官方桌面端 `Gemini.app`**（支持高达 **600,000 字符**超长材料同会话分批投喂），桌面端未运行或不可用时自动无缝回退至 **BrowserOS neo** 网页版；也可用 `/web transport=desktop|web|auto` 强制指定；
+- **零依赖办公文档提取 & L0 项目骨架脱敏打包**：
+  - 勾选「附带本项目」或传指定目录/文件时，自动零依赖解析 `.docx` / `.xlsx` / `.pptx` / `.pdf` 正文内容；
+  - 自动去重同类定稿/审阅双份文档、自动降权参考法规、脱敏常见敏感密钥，并在材料头部生成 **L0 项目文件全貌骨架**；
+- **彻底根治网页版闷机子与罐头拒答**：
+  - **真增量流式 + 6 秒思考心跳**：思考期每 6 秒推送实时心跳防界面假死，正文字段 1.5 秒级增量回传并支持尾部锚点容错续吐；
+  - **防罐头拒答护栏与跨进程排队锁**：自动识别多种罐头拒答话术并触发冷却自动重试；跨进程同账号串行排队加错峰缓冲，防止多窗口并发撞风控；
+- **跨池协作闭环与超时补抓**：
+  - 内置 `plan`（方案规划）/ `review`（硬核复核）/ `research`（联网调研）/ 自由角色预设，支持一键开关联网、是否保留网页记录、以及**原网页断点续聊**（自动防重复灌大包）；
+  - 成品自动落盘至 `双子星外包成果/` 并更新 `LATEST.json` 索引与质量门禁判定，自动生成跨池**交接便签**；
+  - 若后台长思考超时未抓回，直接发 **`/web fetch <pageId>`** 即可把写完的成品补抓归档；随时发 **`/web doctor`** 一键体检桌面端、浏览器端口与排队锁状态。
+- **附带独立防爆窗命令行托管工具（`web-gemini-cli.mjs`）**：
+  - 已随包发布，适合脚本或后台任务直接托管调用（支持 `--role`、`--attach-project`、`--git-diff` 复核差异包、`--test-log`、`--continue-url auto`、`--transport`、`--doctor`、`--latest`、`--dry-run`、`--json`）；运行进度走 `stderr`，完成时 `stdout` 仅输出落盘路径、判定与约 300 字摘要，绝不倾倒全文撑爆终端或上下文窗口。
+
+### 4. 电脑端 DSH 远程维护（`/dsh-host`）
+配合 DSH Go 手机端维护页或任意对话窗口发送斜杠命令即可远程管护电脑端 DSH：
+- `/dsh-host status`：查看电脑端运行状态、活跃任务数与官方新版本更新；
+- `/dsh-host reload`：零打断软刷新电脑端前端界面；
+- `/dsh-host restart wait`：**不打断排队重启**——若电脑端有在途任务则拦截硬杀，静待全部任务自然收尾并稳定空闲后再自动重启；
+- `/dsh-host cancel`：取消已排队的自动重启；
+- `/dsh-host restart force`：记录在途任务断点后立刻强制重启，重启完成自动续跑。
+
+### 5. 全部实用斜杠命令速查
+
+| 命令 | 说明与常用示例 |
+| :--- | :--- |
+| `/quota` | 一屏表格展示各模型家族 5 小时额度、周总额度与精确重置倒计时 |
+| `/go-status` | 一屏总览插件状态、5 分钟热缓存窗口、双池通道状态与全家族额度 |
+| `/effort <模式>` | `status` / `smart`（智能四级路由）/ `auto` / `low` / `medium` / `high` / `xhigh` / `max` |
+| `/web` 或 `/web-gemini` | 支持 `/web plan`、`/web review`、`/web research`、`/web ch`、`/web continue`、`/web latest`、`/web fetch <pageId>`、`/web doctor`、`/web transport=auto\|desktop\|web`、`/web off` |
+| `/dsh-host <动作>` | `status` / `reload` / `restart wait` / `restart force` / `cancel` |
+| `/md [序号]` | 列出授权目录与当前工作区最近修改的 `.md` 文档，支持 `/md 1` 原生排版阅读、`/md 1 p2` 翻页、`/md toc 1` 查看目录 |
+| `/compact` | 当官方原生 `/compact` 未启用时自动桥接至 `/acompact` 或 `/acp` |
+
+---
+
+## 安装与配置 / Installation & Configuration
+
+### 通过 npm 安装（推荐）
 
 ```bash
 dsh plugin add dsh-go-effort
@@ -42,14 +83,58 @@ dsh plugin add dsh-go-effort
 dsh plugin add github:dawangjiaowolaixunshan-dot/dsh-go-effort
 ```
 
-## 配置与测试 / Config & Testing
+### 可选配置（`cordis.patch.yml`）
 
-- 配置文件：在你的 DSH 配置目录 `cordis.patch.yml` 的 `id: dsh-go-effort` 区块下自定义 `pinModels`、`sourceProviders`、`mdRoots`、`showQuotaInGroupName` 等项。
-- 运行测试：
+在 DSH 配置目录 `cordis.patch.yml` 的 `id: dsh-go-effort` 区块下可按需定制：
+
+```yaml
+- insert:
+    - id: dsh-go-effort
+      name: "dsh-go-effort"
+      config:
+        enabled: true
+        providerId: "00-effort-direct"
+        providerName: "★ 思考强度直选"
+        sourceProviders:
+          - antigravity
+        pinModels:
+          - gemini-4-neon
+          - gemini-4-carbon
+          - gemini-4-hydrogen
+        patchOriginalCatalog: true
+        labelStyle: "zh"
+        autoCompactWindow: 400000
+        showQuotaInGroupName: true
+        mdRoots: []   # 可填自定义 Markdown 文档检索根目录数组
+```
+
+---
+
+## 本地测试 / Testing
 
 ```bash
 npm test
 ```
+
+---
+
+## 安全说明 / Security
+
+- **全路由强制连接准入校验**：全部 5 条后端 HTTP 接口（`/api/dsh-go-effort/effort-mode`、`/api/dsh-go-effort/quota`、`/api/dsh-go-effort/outsource`、`/api/dsh-go-effort/host-ops`、`/api/dsh-go-effort/host-reload-stream`）均强制接入 DSH 宿主连接准入层（`connection.requestRejection(req)` / `connection.admit(req)`）；若宿主缺少 `connection` 服务则直接跳过挂载，未认证或跨站请求返回 `401` / `403`；
+- **脱敏打包与重启保护**：外包项目材料打包前自动执行敏感密钥与凭证脱敏；远程维护接口默认拦截存在在途任务时的硬重启，防止误杀正在运行的会话。
+
+---
+
+## DSH 效率全家桶联动
+
+本插件可独立使用，与同系列桌面插件及手机端配合时自动形成全栈工作台闭环：
+
+| 组件 | 核心定位 | 与本插件的协同方式 |
+| :--- | :--- | :--- |
+| **[dsh-go-effort](https://github.com/dawangjiaowolaixunshan-dot/dsh-go-effort)**（本插件） | 双环 AI 余量、智能思考、免费双子星 600K 直通与远程维护 | 负责模型层算力调度、双池余量透传、`/compact` 统一桥接与 `/dsh-host` 远程运维后端 |
+| **[dsh-finder-reveal](https://github.com/dawangjiaowolaixunshan-dot/dsh-finder-reveal)** | 桌面端文件/预览/进度/排版全家桶 | 底栏按钮并排零冲突；共享 `/md` 长文阅读入口；将 `/compact` 桥接交由本插件统一维护 |
+| **[dsh-banana-canvas](https://github.com/dawangjiaowolaixunshan-dot/dsh-banana-canvas)** | 五通道多引擎无限视觉与视频画布 | 共用本机 `BrowserOS neo` 通道习惯，形成“文稿/代码推理省额度 + 视觉/视频无限画布创作”全能工作台 |
+| **DSH Go 手机端** | 移动端远程连接与随身协作 | 直接消费本插件透传的双池余量与倒计时绘制同款双环，并直连 `/api/dsh-go-effort/host-ops` 与 `/outsource` 实现手机端双池切换与远程排队重启 |
 
 ## License
 
